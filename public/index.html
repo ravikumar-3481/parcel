@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#f2ede3" />
+    <meta
+      name="description"
+      content="Parcel sends files between your laptop and phone over the Wi-Fi you already share. No cloud, no accounts, no cables."
+    />
+    <title>Parcel — Files, across the room</title>
+    <link rel="icon" type="image/svg+xml" href="/icons/favicon.svg" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="stylesheet" href="/fonts.css" />
+    <link rel="stylesheet" href="/vendor/phosphor/regular.css" />
+    <link rel="stylesheet" href="/vendor/phosphor/fill.css" />
+    <link rel="stylesheet" href="/css/base.css" />
+    <link rel="stylesheet" href="/css/components.css" />
+    <link rel="stylesheet" href="/css/overlays.css" />
+    <link rel="stylesheet" href="/css/responsive.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <header class="site-header">
+      <div class="header-inner">
+        <a class="brand" href="/" aria-label="Parcel home">
+          <span class="brand-mark" aria-hidden="true"><i class="ph-fill ph-package"></i></span>
+          <span class="brand-word">Parcel</span>
+          <span class="brand-tag">Local file express</span>
+        </a>
+
+        <div class="header-right">
+          <span class="net-pill" id="netPill" data-state="connecting" role="status" aria-live="polite">
+            <span class="net-dot" aria-hidden="true"></span>
+            <span id="netLabel">Connecting</span>
+          </span>
+          <button
+            class="device-chip"
+            id="deviceChip"
+            type="button"
+            aria-label="Rename this device"
+            title="Rename this device"
+          >
+            <i class="ph ph-laptop" id="deviceChipIcon" aria-hidden="true"></i>
+            <span class="device-chip-name" id="deviceChipName">This device</span>
+            <i class="ph ph-pencil-simple device-chip-edit" aria-hidden="true"></i>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main id="main" class="page">
+      <section class="hero" aria-labelledby="heroTitle">
+        <div class="hero-copy">
+          <p class="eyebrow">
+            <span class="eyebrow-line" aria-hidden="true"></span>
+            Same Wi-Fi <span aria-hidden="true">·</span> No cloud <span aria-hidden="true">·</span> No sign-in
+          </p>
+          <h1 id="heroTitle">
+            Files, across<br />
+            <span class="hero-accent"
+              >the room.<svg
+                class="hero-underline"
+                viewBox="0 0 240 14"
+                preserveAspectRatio="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M4 9.5C36 4.2 80 3.6 128 6.6c34 2.1 68 2 108-2.8"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="4"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </span>
+          </h1>
+          <p class="hero-lede">
+            Open this page on your laptop and phone. Drop a file on either screen — it lands on both,
+            straight over your Wi-Fi.
+          </p>
+        </div>
+
+        <div class="postmark" aria-hidden="true">
+          <svg class="postmark-ring" viewBox="0 0 160 160">
+            <defs>
+              <path
+                id="postmarkPath"
+                d="M 80,80 m -59,0 a 59,59 0 1,1 118,0 a 59,59 0 1,1 -118,0"
+              />
+            </defs>
+            <circle cx="80" cy="80" r="74" fill="none" stroke="currentColor" stroke-width="1" />
+            <circle
+              cx="80"
+              cy="80"
+              r="43"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1"
+              stroke-dasharray="2 5"
+            />
+            <text class="postmark-text">
+              <textPath href="#postmarkPath" startOffset="0">
+                SAME WI-FI · NO CLOUD · SAME WI-FI · NO CLOUD ·
+              </textPath>
+            </text>
+          </svg>
+          <span class="postmark-center"><i class="ph-fill ph-package"></i></span>
+        </div>
+      </section>
+
+      <div class="workspace">
+        <div class="primary-col">
+          <section
+            class="dropzone"
+            id="dropzone"
+            role="button"
+            tabindex="0"
+            aria-label="Add files to the parcel. Press Enter to choose files, or drop files here."
+          >
+            <input
+              type="file"
+              id="fileInput"
+              class="file-input"
+              multiple
+              tabindex="-1"
+              aria-hidden="true"
+            />
+            <div class="dropzone-topline">
+              <span class="mono-tag mono-tag-light">New parcel</span>
+              <span class="barcode" aria-hidden="true"></span>
+            </div>
+            <div class="dropzone-main">
+              <span class="dropzone-icon" aria-hidden="true"><i class="ph ph-upload-simple"></i></span>
+              <div class="dropzone-copy">
+                <h2>Drop files here</h2>
+                <p>
+                  <span class="drop-mobile-only">Tap to choose from this device</span>
+                  <span class="drop-desktop-only">or choose from this device</span>
+                  <span aria-hidden="true">·</span> up to <span id="maxFileSizeLabel">5 GB</span> each
+                </p>
+              </div>
+              <span class="dropzone-btn" aria-hidden="true">
+                Choose files <i class="ph ph-arrow-up-right"></i>
+              </span>
+            </div>
+          </section>
+
+          <section class="upload-tray" id="uploadTray" aria-label="Transfers" hidden>
+            <div class="tray-head">
+              <span class="mono-tag" id="trayLabel">Sending</span>
+              <span class="tray-note" id="trayNote">Keep this page open while files fly over.</span>
+            </div>
+            <div class="upload-list" id="uploadList"></div>
+          </section>
+
+          <section class="shelf" aria-labelledby="shelfTitle">
+            <div class="shelf-head">
+              <div class="shelf-title-wrap">
+                <h2 id="shelfTitle">In the parcel</h2>
+                <span class="count-badge" id="fileCount" aria-label="Total files">0</span>
+              </div>
+              <label class="search-box" for="searchInput">
+                <i class="ph ph-magnifying-glass" aria-hidden="true"></i>
+                <input
+                  id="searchInput"
+                  type="search"
+                  placeholder="Find a file"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-label="Find a file by name"
+                />
+                <button type="button" class="search-clear" id="searchClear" aria-label="Clear search" hidden>
+                  <i class="ph ph-x" aria-hidden="true"></i>
+                </button>
+              </label>
+            </div>
+
+            <div class="filter-row" id="filterRow" role="group" aria-label="Filter files by type">
+              <button type="button" class="filter-chip is-active" data-filter="all" aria-pressed="true">
+                All <span data-count="all">0</span>
+              </button>
+              <button type="button" class="filter-chip" data-filter="images" aria-pressed="false">
+                Images <span data-count="images">0</span>
+              </button>
+              <button type="button" class="filter-chip" data-filter="docs" aria-pressed="false">
+                Docs <span data-count="docs">0</span>
+              </button>
+              <button type="button" class="filter-chip" data-filter="media" aria-pressed="false">
+                Media <span data-count="media">0</span>
+              </button>
+              <button type="button" class="filter-chip" data-filter="other" aria-pressed="false">
+                Other <span data-count="other">0</span>
+              </button>
+            </div>
+
+            <div class="file-area" id="fileArea" aria-live="polite"></div>
+
+            <div class="shelf-foot">
+              <span id="shelfSummary">0 files</span>
+              <span class="shelf-foot-note">
+                <i class="ph ph-wifi-high" aria-hidden="true"></i> Stored on this laptop only
+              </span>
+            </div>
+          </section>
+        </div>
+
+        <aside class="side-col" aria-label="Join and devices">
+          <section class="join-card" id="joinCard" aria-labelledby="joinTitle">
+            <div class="join-head">
+              <p class="mono-tag mono-tag-on-dark">Bring in another device</p>
+              <span class="join-stamp">Same Wi-Fi</span>
+            </div>
+            <h2 id="joinTitle">
+              <span class="join-title-desktop">Scan. Open. Send.</span>
+              <span class="join-title-mobile">Open on another device</span>
+            </h2>
+            <p class="join-copy">
+              Point your phone camera at the code — Parcel opens right in the browser. No app to install.
+            </p>
+
+            <div class="join-qr-wrap">
+              <div class="join-qr" id="qrBox" aria-live="polite">
+                <span class="qr-skeleton" aria-hidden="true"></span>
+              </div>
+            </div>
+
+            <div class="join-url-row">
+              <code id="joinUrl" title="Address for other devices">Finding this laptop…</code>
+              <button type="button" class="copy-btn" id="copyUrlBtn" disabled>
+                <i class="ph ph-copy" aria-hidden="true"></i><span id="copyUrlLabel">Copy</span>
+              </button>
+            </div>
+
+            <ol class="join-steps">
+              <li><span>01</span><p>Put both devices on the same Wi-Fi.</p></li>
+              <li><span>02</span><p>Scan the code or type the address.</p></li>
+              <li><span>03</span><p>Drop a file on either screen.</p></li>
+            </ol>
+
+            <p class="join-warning" id="joinWarning" hidden>
+              <i class="ph ph-warning-circle" aria-hidden="true"></i>
+              <span>No Wi-Fi network address was found. Connect this laptop to Wi-Fi and restart Parcel.</span>
+            </p>
+          </section>
+
+          <section class="room" aria-labelledby="roomTitle">
+            <div class="room-head">
+              <h2 id="roomTitle">In this room</h2>
+              <span class="room-count" id="roomCount" aria-label="Devices in this room">1</span>
+            </div>
+            <ul class="device-list" id="deviceList" aria-live="polite"></ul>
+            <p class="room-foot">Devices show up here while they have Parcel open.</p>
+          </section>
+
+          <section class="storage" id="storageSection" aria-label="Storage on this laptop" hidden>
+            <div class="storage-row">
+              <span class="mono-tag">On this laptop</span>
+              <span class="storage-value" id="storageFree">—</span>
+            </div>
+            <div class="storage-bar" aria-hidden="true"><span id="storageBar"></span></div>
+            <p class="storage-meta" id="storageMeta"></p>
+          </section>
+        </aside>
+      </div>
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <p>
+          <i class="ph ph-lock-simple" aria-hidden="true"></i>
+          Files travel only as far as your Wi-Fi router. Nothing is uploaded to the internet.
+        </p>
+        <p class="mono-tag">Parcel / Local only / No account</p>
+      </div>
+    </footer>
+
+    <div class="drag-veil" id="dragVeil" aria-hidden="true">
+      <div class="drag-veil-card">
+        <span class="drag-veil-icon"><i class="ph ph-package"></i></span>
+        <strong>Let go — we’ll carry it.</strong>
+        <span>Every device in this room gets the file.</span>
+      </div>
+    </div>
+
+    <div class="toast-stack" id="toastStack" aria-live="polite" aria-atomic="false"></div>
+
+    <!-- Rename dialog -->
+    <dialog class="modal" id="renameDialog" aria-labelledby="renameTitle">
+      <form class="modal-card" id="renameForm" method="dialog" novalidate>
+        <button type="button" class="icon-btn modal-close" data-close-dialog aria-label="Close">
+          <i class="ph ph-x" aria-hidden="true"></i>
+        </button>
+        <span class="modal-badge" aria-hidden="true"><i class="ph ph-pencil-simple"></i></span>
+        <h2 id="renameTitle">Name this device</h2>
+        <p class="modal-desc">Everyone in the room sees this name next to the files you send.</p>
+        <div class="field">
+          <label for="renameInput">Device name</label>
+          <input id="renameInput" name="deviceName" type="text" maxlength="40" autocomplete="off" />
+          <p class="field-hint">Up to 40 characters.</p>
+          <p class="field-error" id="renameError" role="alert" hidden></p>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close-dialog>Cancel</button>
+          <button type="submit" class="btn btn-ink">Save name</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Remove confirmation -->
+    <dialog class="modal" id="confirmDialog" aria-labelledby="confirmTitle">
+      <div class="modal-card">
+        <button type="button" class="icon-btn modal-close" data-close-dialog aria-label="Close">
+          <i class="ph ph-x" aria-hidden="true"></i>
+        </button>
+        <span class="modal-badge modal-badge-danger" aria-hidden="true"><i class="ph ph-trash"></i></span>
+        <h2 id="confirmTitle">Remove this file?</h2>
+        <p class="modal-desc">
+          <strong id="confirmFileName">This file</strong> will be removed for everyone in this room.
+          This can’t be undone.
+        </p>
+        <p class="field-error confirm-error" id="confirmError" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close-dialog>Keep it</button>
+          <button type="button" class="btn btn-danger" id="confirmDeleteBtn">
+            <i class="ph ph-trash" aria-hidden="true"></i><span id="confirmDeleteLabel">Remove file</span>
+          </button>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- File preview -->
+    <dialog class="modal preview-modal" id="previewDialog" aria-labelledby="previewTitle">
+      <div class="preview-shell">
+        <header class="preview-head">
+          <div class="preview-meta">
+            <span class="mono-tag mono-tag-on-dark" id="previewKind">Preview</span>
+            <h2 id="previewTitle">File</h2>
+          </div>
+          <div class="preview-actions">
+            <a class="btn btn-cream btn-sm" id="previewDownload" href="#" download>
+              <i class="ph ph-download-simple" aria-hidden="true"></i> Download
+            </a>
+            <button type="button" class="icon-btn icon-btn-on-dark" data-close-dialog aria-label="Close preview">
+              <i class="ph ph-x" aria-hidden="true"></i>
+            </button>
+          </div>
+        </header>
+        <div class="preview-body" id="previewBody"></div>
+        <footer class="preview-foot" id="previewFoot"></footer>
+      </div>
+    </dialog>
+
+    <noscript>
+      <div class="noscript">Parcel needs JavaScript enabled in your browser to send and receive files.</div>
+    </noscript>
+
+    <script type="module" src="/js/app.js"></script>
+  </body>
+</html>

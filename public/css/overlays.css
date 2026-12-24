@@ -1,0 +1,512 @@
+/* ==========================================================================
+   Parcel — drag veil, toasts, dialogs, preview
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   Drag veil
+   -------------------------------------------------------------------------- */
+
+.drag-veil {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(242, 237, 227, 0.82);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    opacity 0.2s var(--ease),
+    visibility 0.2s;
+}
+
+body.is-dragging .drag-veil {
+  opacity: 1;
+  visibility: visible;
+}
+
+.drag-veil-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: 92vw;
+  padding: 44px 56px;
+  border: 2px dashed rgba(217, 85, 42, 0.85);
+  border-radius: 30px;
+  background: var(--ink);
+  color: var(--cream);
+  text-align: center;
+  box-shadow: 0 38px 80px -30px rgba(30, 28, 25, 0.6);
+  transform: scale(0.96);
+  transition: transform 0.3s var(--ease);
+}
+
+body.is-dragging .drag-veil-card {
+  transform: scale(1);
+}
+
+.drag-veil-icon {
+  display: grid;
+  place-items: center;
+  width: 72px;
+  height: 72px;
+  margin-bottom: 8px;
+  border-radius: 22px;
+  background: var(--accent);
+  color: var(--ink);
+  font-size: 34px;
+  animation: bob 2.2s ease-in-out infinite;
+}
+
+.drag-veil-card strong {
+  font-size: clamp(1.5rem, 4vw, 2.2rem);
+  font-weight: 600;
+  letter-spacing: -0.035em;
+  line-height: 1.1;
+}
+
+.drag-veil-card > span:last-child {
+  color: rgba(247, 243, 234, 0.65);
+  font-size: 14px;
+}
+
+/* --------------------------------------------------------------------------
+   Toasts
+   -------------------------------------------------------------------------- */
+
+.toast-stack {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+  max-width: min(380px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.toast {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  max-width: 100%;
+  padding: 10px 15px 10px 10px;
+  border: 1px solid rgba(247, 243, 234, 0.12);
+  border-radius: 16px;
+  background: var(--ink);
+  color: var(--cream);
+  box-shadow: 0 20px 40px -18px rgba(30, 28, 25, 0.55);
+  pointer-events: auto;
+  animation: toast-in 0.42s var(--ease) both;
+}
+
+.toast.is-leaving {
+  animation: toast-out 0.25s ease both;
+}
+
+.toast-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  background: var(--accent);
+  color: var(--ink);
+  font-size: 17px;
+}
+
+.toast[data-type='error'] .toast-icon {
+  background: #e4806a;
+}
+
+.toast-text {
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/* --------------------------------------------------------------------------
+   Dialogs (rename + confirm share the same shell)
+   -------------------------------------------------------------------------- */
+
+.modal {
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+}
+
+.modal[open] {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.modal::backdrop {
+  background: rgba(22, 19, 16, 0.58);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
+
+.modal-card {
+  position: relative;
+  width: min(420px, 100%);
+  max-height: calc(100dvh - 40px);
+  padding: 28px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 26px;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 36px 80px -24px rgba(20, 17, 14, 0.55);
+  animation: modal-in 0.34s var(--ease) both;
+}
+
+.modal-close {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+}
+
+.modal-badge {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  margin-bottom: 16px;
+  border-radius: 15px;
+  background: var(--accent-soft);
+  color: var(--accent-deep);
+  font-size: 22px;
+}
+
+.modal-badge-danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.modal-card h2 {
+  padding-right: 28px;
+  color: var(--ink);
+  font-size: 1.45rem;
+  font-weight: 600;
+  letter-spacing: -0.035em;
+  line-height: 1.2;
+}
+
+.modal-desc {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+
+.modal-desc strong {
+  color: var(--ink);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 18px;
+}
+
+.field label {
+  color: var(--ink-soft);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+}
+
+.field input {
+  width: 100%;
+  height: 46px;
+  padding: 0 14px;
+  border: 1.5px solid var(--line-strong);
+  border-radius: 13px;
+  outline: none;
+  background: var(--surface-strong);
+  color: var(--ink);
+  font-size: 14.5px;
+  transition:
+    border-color 0.2s,
+    box-shadow 0.2s;
+}
+
+.field input:focus {
+  border-color: var(--ink);
+  box-shadow: 0 0 0 3px rgba(217, 85, 42, 0.2);
+}
+
+.field input[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+
+.field-hint {
+  color: var(--muted-2);
+  font-size: 12px;
+}
+
+.field-error {
+  color: var(--danger);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.45;
+}
+
+.confirm-error {
+  margin-top: 14px;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 24px;
+}
+
+/* --------------------------------------------------------------------------
+   Preview dialog
+   -------------------------------------------------------------------------- */
+
+.preview-shell {
+  display: flex;
+  flex-direction: column;
+  width: min(1060px, 100%);
+  height: min(88dvh, 900px);
+  overflow: hidden;
+  border: 1px solid rgba(247, 243, 234, 0.14);
+  border-radius: 26px;
+  background: var(--ink);
+  color: var(--cream);
+  box-shadow: 0 40px 90px -24px rgba(10, 9, 8, 0.7);
+  animation: modal-in 0.34s var(--ease) both;
+}
+
+.preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  gap: 16px;
+  padding: 16px 16px 16px 24px;
+  border-bottom: 1px solid rgba(247, 243, 234, 0.11);
+}
+
+.preview-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.preview-meta h2 {
+  overflow: hidden;
+  color: var(--cream);
+  font-size: 1.02rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preview-actions {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 8px;
+}
+
+.preview-body {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: #15130f;
+}
+
+.preview-body > img,
+.preview-body > video {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+.preview-body > video {
+  width: 100%;
+  height: 100%;
+  background: #0d0c0a;
+}
+
+.preview-pdf {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #ffffff;
+}
+
+.preview-text-wrap {
+  width: 100%;
+  height: 100%;
+  padding: 26px 28px;
+  overflow: auto;
+  background: var(--cream);
+  color: var(--ink);
+}
+
+.preview-text {
+  margin: 0;
+  color: var(--ink-soft);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+  white-space: pre-wrap;
+}
+
+.preview-audio {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 22px;
+  width: 100%;
+  padding: 32px;
+}
+
+.preview-audio-art {
+  display: grid;
+  place-items: center;
+  width: 112px;
+  height: 112px;
+  border-radius: 28px;
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-size: 48px;
+  box-shadow: inset 0 -3px 0 rgba(30, 28, 25, 0.08);
+}
+
+.preview-audio audio {
+  width: min(440px, 100%);
+  accent-color: var(--accent);
+}
+
+.preview-audio p {
+  color: rgba(247, 243, 234, 0.52);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.preview-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  padding: 28px;
+}
+
+.preview-loading .sk {
+  background: rgba(247, 243, 234, 0.1);
+}
+
+.preview-loading .sk::after {
+  background: linear-gradient(90deg, transparent, rgba(247, 243, 234, 0.08), transparent);
+}
+
+.preview-loading .sk-line {
+  width: 100%;
+  height: 11px;
+}
+
+.preview-loading .sk-line.short {
+  width: 42%;
+}
+
+.preview-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: 34ch;
+  padding: 32px;
+  color: rgba(247, 243, 234, 0.72);
+  font-size: 13.5px;
+  line-height: 1.55;
+  text-align: center;
+}
+
+.preview-error i {
+  margin-bottom: 4px;
+  color: #f19a76;
+  font-size: 34px;
+}
+
+.preview-error strong {
+  color: var(--cream);
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.preview-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding: 12px 24px;
+  border-top: 1px solid rgba(247, 243, 234, 0.11);
+  color: rgba(247, 243, 234, 0.56);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  line-height: 1.5;
+  text-transform: uppercase;
+}
+
+/* --------------------------------------------------------------------------
+   Small helper classes
+   -------------------------------------------------------------------------- */
+
+.spin {
+  animation: spin 0.9s linear infinite;
+}
+
+.no-scroll {
+  overflow: hidden;
+}

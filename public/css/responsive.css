@@ -1,0 +1,655 @@
+/* ==========================================================================
+   Parcel — responsive layout + reduced motion
+   ========================================================================== */
+
+@media (max-width: 1200px) {
+  .brand-tag {
+    display: none;
+  }
+
+  .workspace {
+    grid-template-columns: minmax(0, 1fr) 356px;
+    gap: 28px;
+  }
+}
+
+@media (max-width: 1040px) {
+  .workspace {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 28px;
+  }
+
+  .side-col {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: start;
+    gap: 26px 28px;
+  }
+
+  .join-card {
+    grid-column: 1;
+  }
+
+  .room {
+    grid-column: 2;
+    margin-top: 4px;
+    padding: 0;
+  }
+
+  .storage {
+    grid-column: 1 / -1;
+    margin-top: 0;
+    padding: 18px 0 0;
+  }
+}
+
+@media (max-width: 880px) {
+  .postmark {
+    display: none;
+  }
+
+  .hero-copy {
+    max-width: 680px;
+  }
+}
+
+@media (max-width: 760px) {
+  .header-inner {
+    min-height: 60px;
+    padding: 10px 16px;
+    gap: 10px;
+  }
+
+  .brand {
+    gap: 9px;
+  }
+
+  .brand-mark {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    font-size: 18px;
+  }
+
+  .brand-word {
+    font-size: 1.28rem;
+  }
+
+  .header-right {
+    gap: 7px;
+  }
+
+  .net-pill {
+    height: 34px;
+    padding: 0 10px;
+    font-size: 10px;
+  }
+
+  .device-chip {
+    height: 36px;
+    max-width: 168px;
+    padding: 0 9px 0 10px;
+    font-size: 12.5px;
+    gap: 6px;
+  }
+
+  .device-chip > i:first-child {
+    font-size: 16px;
+  }
+
+  .device-chip-edit {
+    display: none;
+  }
+
+  .page {
+    padding: 0 16px 24px;
+  }
+
+  .hero {
+    padding: 34px 0 24px;
+  }
+
+  .eyebrow {
+    gap: 6px;
+    font-size: 10.5px;
+    letter-spacing: 0.11em;
+  }
+
+  .eyebrow-line {
+    width: 22px;
+  }
+
+  .hero h1 {
+    margin-top: 14px;
+    font-size: clamp(2.65rem, 11.6vw, 3.5rem);
+    letter-spacing: -0.055em;
+  }
+
+  .hero-lede {
+    margin-top: 17px;
+    font-size: 15.5px;
+    line-height: 1.56;
+  }
+
+  /* Dropzone becomes a big friendly tap target */
+  .dropzone {
+    min-height: 178px;
+    gap: 22px;
+    padding: 16px 18px 20px;
+    border-radius: 24px;
+  }
+
+  .dropzone::before {
+    top: -120px;
+    right: -110px;
+  }
+
+  .dropzone::after {
+    display: none;
+  }
+
+  .barcode {
+    width: 62px;
+    height: 18px;
+  }
+
+  .dropzone-main {
+    gap: 14px;
+  }
+
+  .dropzone-icon {
+    width: 54px;
+    height: 54px;
+    border-radius: 16px;
+    font-size: 26px;
+  }
+
+  .dropzone-copy h2 {
+    font-size: 1.38rem;
+  }
+
+  .dropzone-copy p {
+    margin-top: 6px;
+    font-size: 12.5px;
+  }
+
+  .dropzone-btn {
+    display: none;
+  }
+
+  .drop-mobile-only {
+    display: inline;
+  }
+
+  .drop-desktop-only {
+    display: none;
+  }
+
+  .upload-tray {
+    padding: 14px 15px 4px;
+    border-radius: 20px;
+  }
+
+  .upload-item {
+    grid-template-columns: 34px minmax(0, 1fr) auto;
+    gap: 10px;
+    padding: 11px 0;
+  }
+
+  .upload-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    font-size: 16px;
+  }
+
+  .tray-note {
+    display: none;
+  }
+
+  .shelf {
+    margin-top: 18px;
+    padding: 18px 14px 12px;
+    border-radius: 24px;
+  }
+
+  .shelf-head {
+    gap: 10px 12px;
+  }
+
+  .shelf-title-wrap h2 {
+    font-size: 1.22rem;
+  }
+
+  .search-box {
+    flex: 1 1 140px;
+    max-width: 220px;
+    height: 40px;
+    padding-left: 11px;
+  }
+
+  .filter-row {
+    margin-top: 12px;
+  }
+
+  .file-area {
+    min-height: 230px;
+    margin-top: 6px;
+  }
+
+  .file-row {
+    grid-template-columns: 48px minmax(0, 1fr) auto;
+    gap: 11px;
+    padding: 12px 4px;
+    border-radius: 14px;
+  }
+
+  .file-row:not(:last-child)::after {
+    right: 4px;
+    left: 4px;
+  }
+
+  .file-thumb {
+    width: 48px;
+    height: 48px;
+    border-radius: 13px;
+    font-size: 21px;
+  }
+
+  .file-name {
+    font-size: 0.9rem;
+  }
+
+  .file-meta {
+    column-gap: 5px;
+    font-size: 12px;
+  }
+
+  .meta-uploader span {
+    max-width: 150px;
+  }
+
+  /* The sender wraps onto its own line on phones, so it needs no leading dot. */
+  .sep-uploader {
+    display: none;
+  }
+
+  .file-actions {
+    gap: 0;
+  }
+
+  /* On phones the thumbnail and file name already open the preview. */
+  .action-preview {
+    display: none;
+  }
+
+  .action-btn {
+    width: 36px;
+    height: 36px;
+    font-size: 17px;
+  }
+
+  .empty-state {
+    padding: 30px 12px 38px;
+  }
+
+  .empty-art {
+    width: 112px;
+    height: 112px;
+    margin-bottom: 16px;
+  }
+
+  .empty-stamp {
+    width: 64px;
+    height: 64px;
+    border-radius: 18px;
+    font-size: 28px;
+  }
+
+  .empty-stamp::after {
+    border-radius: 13px;
+  }
+
+  .shelf-foot {
+    padding-top: 12px;
+    font-size: 10px;
+  }
+
+  .skeleton-row {
+    grid-template-columns: 48px minmax(0, 1fr);
+    padding: 13px 4px;
+  }
+
+  .sk-thumb {
+    width: 48px;
+    height: 48px;
+    border-radius: 13px;
+  }
+
+  .sk-actions {
+    display: none;
+  }
+
+  /* Sidebar stacks under the files; join card goes compact */
+  .side-col {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+  }
+
+  .join-card {
+    padding: 18px;
+    border-radius: 22px;
+  }
+
+  .join-card::before {
+    top: -90px;
+    right: -80px;
+  }
+
+  .join-card h2 {
+    margin-top: 7px;
+    font-size: 1.25rem;
+  }
+
+  .join-title-desktop {
+    display: none;
+  }
+
+  .join-title-mobile {
+    display: inline;
+  }
+
+  .join-copy,
+  .join-qr-wrap,
+  .join-steps {
+    display: none;
+  }
+
+  .join-url-row {
+    margin-top: 13px;
+  }
+
+  .join-stamp {
+    padding: 4px 7px;
+    font-size: 9px;
+  }
+
+  .room {
+    margin-top: 24px;
+    padding: 0 2px;
+  }
+
+  .storage {
+    margin-top: 20px;
+    padding: 16px 2px 0;
+  }
+
+  .site-footer {
+    margin-top: 36px;
+  }
+
+  .footer-inner {
+    padding: 18px 16px 26px;
+    font-size: 12px;
+  }
+
+  .footer-inner .mono-tag {
+    display: none;
+  }
+
+  .modal[open] {
+    padding: 14px;
+  }
+
+  .modal-card {
+    padding: 24px;
+    border-radius: 24px;
+  }
+
+  .drag-veil-card {
+    padding: 34px 26px;
+    border-radius: 26px;
+  }
+
+  .toast-stack {
+    right: 14px;
+    bottom: calc(14px + env(safe-area-inset-bottom));
+    left: 14px;
+    align-items: stretch;
+    max-width: none;
+  }
+
+  .toast {
+    width: fit-content;
+    max-width: 100%;
+  }
+}
+
+/* Full-bleed preview on phones */
+@media (max-width: 720px) {
+  .preview-modal[open] {
+    padding: 0;
+  }
+
+  .preview-shell {
+    width: 100%;
+    height: 100dvh;
+    border: 0;
+    border-radius: 0;
+  }
+
+  .preview-head {
+    padding: 12px 12px 12px 16px;
+  }
+
+  .preview-meta h2 {
+    font-size: 0.95rem;
+  }
+
+  .preview-actions {
+    gap: 4px;
+  }
+
+  .preview-foot {
+    padding: 10px 16px calc(10px + env(safe-area-inset-bottom));
+    font-size: 10px;
+  }
+
+  .preview-text-wrap {
+    padding: 18px 16px calc(18px + env(safe-area-inset-bottom));
+  }
+}
+
+@media (max-width: 430px) {
+  .page {
+    padding: 0 12px 20px;
+  }
+
+  .header-inner {
+    padding: 10px 12px;
+  }
+
+  .net-pill {
+    padding: 0 9px;
+  }
+
+  .device-chip {
+    max-width: 142px;
+    padding: 0 9px 0 9px;
+  }
+
+  .hero {
+    padding: 28px 0 20px;
+  }
+
+  .hero h1 {
+    font-size: clamp(2.45rem, 12.4vw, 3rem);
+  }
+
+  .hero-lede {
+    font-size: 14.5px;
+  }
+
+  .dropzone {
+    min-height: 164px;
+    padding: 14px 14px 18px;
+    gap: 18px;
+  }
+
+  .dropzone-icon {
+    width: 46px;
+    height: 46px;
+    border-radius: 14px;
+    font-size: 23px;
+  }
+
+  .dropzone-copy h2 {
+    font-size: 1.22rem;
+  }
+
+  .dropzone-copy p {
+    font-size: 11.5px;
+  }
+
+  .shelf {
+    padding: 16px 12px 10px;
+  }
+
+  .shelf-head {
+    gap: 10px;
+  }
+
+  .search-box {
+    flex-basis: 150px;
+    max-width: none;
+  }
+
+  .filter-row {
+    gap: 4px;
+  }
+
+  .filter-chip {
+    height: 34px;
+    padding: 0 10px;
+    gap: 4px;
+    font-size: 12px;
+  }
+
+  .filter-chip span {
+    font-size: 10px;
+  }
+
+  .join-card {
+    padding: 16px;
+  }
+
+  .join-url-row {
+    padding-left: 12px;
+  }
+
+  .join-url-row code {
+    font-size: 12px;
+  }
+
+  .copy-btn {
+    padding: 0 10px;
+  }
+
+  .modal-card {
+    padding: 22px 20px;
+  }
+
+  .preview-actions .btn-sm {
+    padding: 0 11px;
+  }
+}
+
+/* Very narrow phones: give file names the whole row and tuck actions below */
+@media (max-width: 360px) {
+  .device-chip {
+    max-width: 118px;
+  }
+
+  .file-row {
+    grid-template-columns: 46px minmax(0, 1fr);
+    row-gap: 6px;
+  }
+
+  .file-thumb {
+    width: 46px;
+    height: 46px;
+  }
+
+  .file-actions {
+    grid-column: 2;
+    margin-left: -8px;
+  }
+
+  .file-row:not(:last-child)::after {
+    bottom: 0;
+  }
+
+  .filter-chip {
+    padding: 0 9px;
+    font-size: 11.5px;
+  }
+}
+
+/* Pointer-coarse devices: bump small hit areas without widening the chips */
+@media (pointer: coarse) {
+  .filter-row {
+    gap: 4px;
+  }
+
+  .filter-chip {
+    height: 38px;
+    padding: 0 10px;
+  }
+
+  .action-btn {
+    width: 40px;
+    height: 40px;
+  }
+
+  .copy-btn {
+    height: 40px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.001ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+
+  .postmark-ring,
+  .empty-art::before,
+  .dropzone-icon,
+  .drag-veil-icon,
+  .net-dot,
+  .live-dot {
+    animation: none !important;
+  }
+
+  .hero-copy,
+  .dropzone,
+  .shelf,
+  .join-card,
+  .room,
+  .storage,
+  .file-row {
+    opacity: 1 !important;
+    transform: none !important;
+  }
+
+  .postmark {
+    opacity: 0.9 !important;
+    transform: rotate(7deg) !important;
+  }
+}
