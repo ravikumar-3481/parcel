@@ -51,6 +51,39 @@
       </div>
     </header>
 
+    <!-- Authentication screen -->
+    <div class="auth-screen" id="authScreen" role="dialog" aria-modal="true" aria-labelledby="authTitle" hidden>
+      <div class="auth-card">
+        <span class="modal-badge" aria-hidden="true"><i class="ph ph-shield-check"></i></span>
+        <header class="auth-head">
+          <h2 id="authTitle">Verify this device</h2>
+          <p>Parcel requires a one-time code to connect devices on this network.</p>
+        </header>
+        <form class="auth-body" id="authForm" novalidate>
+          <p class="auth-pin-display" id="authPinLabel">
+            Enter the 6-digit code shown in the server terminal for this device.
+          </p>
+          <div class="field">
+            <label for="authPinInput">6-digit code</label>
+            <input
+              type="text"
+              id="authPinInput"
+              inputmode="numeric"
+              pattern="[0-9]*"
+              maxlength="6"
+              autocomplete="one-time-code"
+              placeholder="000000"
+              aria-label="Enter 6-digit authentication code"
+            />
+            <p class="field-error" id="authError" role="alert" hidden></p>
+          </div>
+          <div class="modal-actions auth-actions">
+            <button type="submit" class="btn btn-ink" id="authSubmitBtn">Verify device</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
     <main id="main" class="page">
       <section class="hero" aria-labelledby="heroTitle">
         <div class="hero-copy">
@@ -59,7 +92,7 @@
             Same Wi-Fi <span aria-hidden="true">·</span> No cloud <span aria-hidden="true">·</span> No sign-in
           </p>
           <h1 id="heroTitle">
-            Files, across<br />
+            Share Files, across<br />
             <span class="hero-accent"
               >the room.<svg
                 class="hero-underline"

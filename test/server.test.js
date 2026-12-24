@@ -12,6 +12,8 @@ import {
   listLanAddresses,
   pickPrimaryAddress,
 } from '../server.js';
+import { DEVICE_KEY, loadStoredDevice, saveDeviceInfo } from '../public/js/utils.js';
+import { renderDeviceManagerView, stripAnsi, visibleLength } from '../cli/devices.js';
 
 async function makeTempDir(prefix = 'parcel-test-') {
   return fsp.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -32,14 +34,72 @@ async function startServer(overrides = {}) {
   return { parcel, dataDir, port: address.port, baseUrl };
 }
 
-function uploadFile(baseUrl, { name, type = 'application/octet-stream', content, device = {} }) {
+async function authenticateClient(port, capturedPins, device = {}) {
+  const startLen = capturedPins.length;
+  const client = await connectWs(port);
+  try {
+    client.send({
+      type: 'hello',
+      device: {
+        id: device.id || 'test-auth-device-1',
+        name: device.name || 'Test laptop',
+        kind: device.kind || 'laptop',
+      },
+    });
+    await client.next((msg) => msg.type === 'auth:request');
+    const pin = capturedPins[startLen];
+    assert.ok(pin, 'Expected server to log a 6-digit device PIN');
+    client.send({ type: 'auth:verify', pin });
+    const success = await client.next((msg) => msg.type === 'auth:success');
+    assert.ok(success.token);
+    return success.token;
+  } finally {
+    await client.close();
+  }
+}
+
+async function startAuthedServer(overrides = {}) {
+  const capturedPins = [];
+  const originalLog = console.log;
+  const ctx = await startServer({ ...overrides, quiet: false });
+  const hook = (...args) => {
+    const line = args.join(' ');
+    const match = line.match(/Device PIN .*?:\s*(\d{6})/);
+    if (match) capturedPins.push(match[1]);
+    else originalLog(...args);
+  };
+  console.log = hook;
+  const token = await authenticateClient(ctx.port, capturedPins);
+  const authHeaders = (extra = {}) => ({ ...extra, Authorization: `Bearer ${token}` });
+  const authedFetch = (url, init = {}) =>
+    fetch(url, {
+      ...init,
+      headers: {
+        ...authHeaders(),
+        ...(init.headers || {}),
+      },
+    });
+  return {
+    ...ctx,
+    token,
+    capturedPins,
+    authHeaders,
+    authedFetch,
+    restoreLog() {
+      if (console.log === hook) console.log = originalLog;
+    },
+  };
+}
+
+function uploadFile(baseUrl, { name, type = 'application/octet-stream', content, device = {}, token = null }) {
   const form = new FormData();
   const blob = content instanceof Blob ? content : new Blob([content], { type });
   form.append('file', blob, name);
   form.append('deviceId', device.id || 'device-aaaaaaaa');
   form.append('deviceName', device.name || 'Test laptop');
   form.append('deviceKind', device.kind || 'laptop');
-  return fetch(`${baseUrl}/api/files`, { method: 'POST', body: form });
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  return fetch(`${baseUrl}/api/files`, { method: 'POST', body: form, headers });
 }
 
 function connectWs(port) {
@@ -153,14 +213,15 @@ describe('LAN address selection', () => {
 /* -------------------------------------------------------------------------- */
 
 describe('Parcel server', () => {
-  /** @type {Awaited<ReturnType<typeof startServer>>} */
+  /** @type {Awaited<ReturnType<typeof startAuthedServer>>} */
   let ctx;
 
   before(async () => {
-    ctx = await startServer();
+    ctx = await startAuthedServer();
   });
 
   after(async () => {
+    ctx.restoreLog();
     await ctx.parcel.close();
     await fsp.rm(ctx.dataDir, { recursive: true, force: true });
   });
@@ -178,13 +239,59 @@ describe('Parcel server', () => {
   });
 
   test('starts with an empty file list', async () => {
-    const response = await fetch(`${ctx.baseUrl}/api/files`);
+    const response = await ctx.authedFetch(`${ctx.baseUrl}/api/files`);
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { files: [], totalBytes: 0 });
   });
 
+  test('requires authentication on all /api/files* endpoints and supports cookie sessions', async () => {
+    const dummyId = '00000000-0000-4000-8000-000000000000';
+    for (const [method, url] of [
+      ['GET', `${ctx.baseUrl}/api/files`],
+      ['POST', `${ctx.baseUrl}/api/files`],
+      ['GET', `${ctx.baseUrl}/api/files/${dummyId}/download`],
+      ['GET', `${ctx.baseUrl}/api/files/${dummyId}/raw`],
+      ['DELETE', `${ctx.baseUrl}/api/files/${dummyId}`],
+    ]) {
+      const res = await fetch(url, { method });
+      assert.equal(res.status, 401, `${method} ${url} should require auth`);
+      assert.equal((await res.json()).code, 'AUTH_REQUIRED');
+    }
+
+    const badSession = await fetch(`${ctx.baseUrl}/api/auth/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'bad-token' }),
+    });
+    assert.equal(badSession.status, 401);
+
+    const goodSession = await fetch(`${ctx.baseUrl}/api/auth/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: ctx.token, deviceId: 'test-auth-device-1' }),
+    });
+    assert.equal(goodSession.status, 200);
+    const setCookie = goodSession.headers.get('set-cookie') || '';
+    assert.match(setCookie, /^parcel_token=/);
+    assert.match(setCookie, /HttpOnly/i);
+    assert.match(setCookie, /SameSite=Lax/i);
+    const cookieHeader = setCookie.split(';')[0];
+
+    const withCookie = await fetch(`${ctx.baseUrl}/api/files`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(withCookie.status, 200);
+
+    const logout = await fetch(`${ctx.baseUrl}/api/auth/logout`, { method: 'POST' });
+    assert.equal(logout.status, 200);
+    assert.match(logout.headers.get('set-cookie') || '', /Max-Age=0/i);
+  });
+
   test('rejects an upload with no file', async () => {
-    const response = await fetch(`${ctx.baseUrl}/api/files`, { method: 'POST', body: new FormData() });
+    const response = await ctx.authedFetch(`${ctx.baseUrl}/api/files`, {
+      method: 'POST',
+      body: new FormData(),
+    });
     assert.equal(response.status, 400);
     assert.equal((await response.json()).code, 'NO_FILE');
   });
@@ -195,6 +302,7 @@ describe('Parcel server', () => {
       type: 'text/plain',
       content: 'hello from parcel',
       device: { id: 'laptop-11111111', name: 'Ravi’s laptop', kind: 'laptop' },
+      token: ctx.token,
     });
     assert.equal(response.status, 201);
     const { file } = await response.json();
@@ -210,7 +318,7 @@ describe('Parcel server', () => {
     });
     assert.ok(!Number.isNaN(Date.parse(file.uploadedAt)));
 
-    const listed = await (await fetch(`${ctx.baseUrl}/api/files`)).json();
+    const listed = await (await ctx.authedFetch(`${ctx.baseUrl}/api/files`)).json();
     assert.equal(listed.files.length, 1);
     assert.equal(listed.files[0].id, file.id);
     assert.equal(listed.totalBytes, 17);
@@ -226,16 +334,19 @@ describe('Parcel server', () => {
       name: 'Report.pdf',
       type: 'application/pdf',
       content: '%PDF-1.4 first',
+      token: ctx.token,
     });
     const second = await uploadFile(ctx.baseUrl, {
       name: 'Report.pdf',
       type: 'application/pdf',
       content: '%PDF-1.4 second',
+      token: ctx.token,
     });
     const third = await uploadFile(ctx.baseUrl, {
       name: 'report.pdf',
       type: 'application/pdf',
       content: '%PDF-1.4 third',
+      token: ctx.token,
     });
     assert.equal((await first.json()).file.name, 'Report.pdf');
     assert.equal((await second.json()).file.name, 'Report (2).pdf');
@@ -247,6 +358,7 @@ describe('Parcel server', () => {
       name: 'cat.png',
       type: 'application/octet-stream',
       content: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+      token: ctx.token,
     });
     const { file } = await response.json();
     assert.equal(file.type, 'image/png');
@@ -258,10 +370,11 @@ describe('Parcel server', () => {
       name: 'résumé final.txt',
       type: 'text/plain',
       content: 'line one\nline two\n',
+      token: ctx.token,
     });
     const { file } = await uploaded.json();
 
-    const response = await fetch(`${ctx.baseUrl}/api/files/${file.id}/download`);
+    const response = await ctx.authedFetch(`${ctx.baseUrl}/api/files/${file.id}/download`);
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('content-type'), 'text/plain; charset=utf-8');
     const disposition = response.headers.get('content-disposition');
@@ -276,9 +389,10 @@ describe('Parcel server', () => {
       name: 'readme.md',
       type: 'text/markdown',
       content: '# Hello\n\nThis is **markdown**.',
+      token: ctx.token,
     });
     const { file: textFile } = await textUpload.json();
-    const raw = await fetch(`${ctx.baseUrl}/api/files/${textFile.id}/raw`);
+    const raw = await ctx.authedFetch(`${ctx.baseUrl}/api/files/${textFile.id}/raw`);
     assert.equal(raw.status, 200);
     assert.equal(raw.headers.get('content-type'), 'text/plain; charset=utf-8');
     assert.match(raw.headers.get('content-disposition'), /^inline;/);
@@ -286,7 +400,7 @@ describe('Parcel server', () => {
     assert.match(raw.headers.get('content-security-policy'), /frame-ancestors 'self'/);
     assert.equal(await raw.text(), '# Hello\n\nThis is **markdown**.');
 
-    const range = await fetch(`${ctx.baseUrl}/api/files/${textFile.id}/raw`, {
+    const range = await ctx.authedFetch(`${ctx.baseUrl}/api/files/${textFile.id}/raw`, {
       headers: { Range: 'bytes=0-6' },
     });
     assert.equal(range.status, 206);
@@ -296,31 +410,33 @@ describe('Parcel server', () => {
       name: 'evil.html',
       type: 'text/html',
       content: '<script>alert(1)</script>',
+      token: ctx.token,
     });
     const { file: htmlFile } = await htmlUpload.json();
     assert.equal(htmlFile.preview, null);
-    const blocked = await fetch(`${ctx.baseUrl}/api/files/${htmlFile.id}/raw`);
+    const blocked = await ctx.authedFetch(`${ctx.baseUrl}/api/files/${htmlFile.id}/raw`);
     assert.equal(blocked.status, 415);
 
     const zipUpload = await uploadFile(ctx.baseUrl, {
       name: 'bundle.zip',
       type: 'application/zip',
       content: new Uint8Array([0x50, 0x4b, 0x03, 0x04]),
+      token: ctx.token,
     });
     const { file: zipFile } = await zipUpload.json();
     assert.equal(zipFile.preview, null);
-    assert.equal((await fetch(`${ctx.baseUrl}/api/files/${zipFile.id}/raw`)).status, 415);
-    const zipDownload = await fetch(`${ctx.baseUrl}/api/files/${zipFile.id}/download`);
+    assert.equal((await ctx.authedFetch(`${ctx.baseUrl}/api/files/${zipFile.id}/raw`)).status, 415);
+    const zipDownload = await ctx.authedFetch(`${ctx.baseUrl}/api/files/${zipFile.id}/download`);
     assert.equal(zipDownload.status, 200);
     assert.equal(Number(zipDownload.headers.get('content-length')), 4);
   });
 
   test('returns 404 JSON for unknown files', async () => {
     const missing = '00000000-0000-4000-8000-000000000000';
-    const download = await fetch(`${ctx.baseUrl}/api/files/${missing}/download`);
+    const download = await ctx.authedFetch(`${ctx.baseUrl}/api/files/${missing}/download`);
     assert.equal(download.status, 404);
     assert.match(download.headers.get('content-type'), /application\/json/);
-    const remove = await fetch(`${ctx.baseUrl}/api/files/${missing}`, { method: 'DELETE' });
+    const remove = await ctx.authedFetch(`${ctx.baseUrl}/api/files/${missing}`, { method: 'DELETE' });
     assert.equal(remove.status, 404);
     const unknownApi = await fetch(`${ctx.baseUrl}/api/nope`);
     assert.equal(unknownApi.status, 404);
@@ -332,13 +448,14 @@ describe('Parcel server', () => {
       name: 'temporary.txt',
       type: 'text/plain',
       content: 'delete me',
+      token: ctx.token,
     });
     const { file } = await upload.json();
-    const response = await fetch(`${ctx.baseUrl}/api/files/${file.id}`, { method: 'DELETE' });
+    const response = await ctx.authedFetch(`${ctx.baseUrl}/api/files/${file.id}`, { method: 'DELETE' });
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { ok: true, id: file.id });
     await assert.rejects(fsp.access(path.join(ctx.dataDir, 'files', file.id)));
-    const listed = await (await fetch(`${ctx.baseUrl}/api/files`)).json();
+    const listed = await (await ctx.authedFetch(`${ctx.baseUrl}/api/files`)).json();
     assert.ok(!listed.files.some((item) => item.id === file.id));
   });
 
@@ -368,14 +485,55 @@ describe('Parcel server', () => {
 
 /* -------------------------------------------------------------------------- */
 
+describe('saveDeviceInfo', () => {
+  test('saves and updates normalized device info in localStorage', () => {
+    const store = new Map();
+    const originalStorage = globalThis.localStorage;
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (key) => (store.has(key) ? store.get(key) : null),
+        setItem: (key, val) => store.set(key, String(val)),
+        removeItem: (key) => store.delete(key),
+      },
+    });
+    try {
+      const saved = saveDeviceInfo({
+        id: 'device-12345678',
+        name: '  Ravi   Laptop  ',
+        kind: 'laptop',
+      });
+      assert.deepEqual(saved, { id: 'device-12345678', name: 'Ravi Laptop', kind: 'laptop' });
+
+      const raw = JSON.parse(store.get(DEVICE_KEY));
+      assert.equal(raw.id, 'device-12345678');
+      assert.equal(raw.name, 'Ravi Laptop');
+      assert.equal(raw.kind, 'laptop');
+      assert.ok(!Number.isNaN(Date.parse(raw.updatedAt)));
+
+      const renamed = saveDeviceInfo({ name: 'Desk PC' });
+      assert.deepEqual(renamed, { id: 'device-12345678', name: 'Desk PC', kind: 'laptop' });
+      assert.deepEqual(loadStoredDevice(), renamed);
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: originalStorage,
+      });
+    }
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+
 describe('Upload limits, persistence and real-time events', () => {
   test('rejects oversized and multi-file uploads', async () => {
-    const ctx = await startServer({ maxFileSize: 64 });
+    const ctx = await startAuthedServer({ maxFileSize: 64 });
     try {
       const tooBig = await uploadFile(ctx.baseUrl, {
         name: 'big.bin',
         type: 'application/octet-stream',
         content: new Uint8Array(200),
+        token: ctx.token,
       });
       assert.equal(tooBig.status, 413);
       const tooBigBody = await tooBig.json();
@@ -385,14 +543,15 @@ describe('Upload limits, persistence and real-time events', () => {
       const form = new FormData();
       form.append('file', new Blob(['a']), 'a.txt');
       form.append('file', new Blob(['b']), 'b.txt');
-      const twoFiles = await fetch(`${ctx.baseUrl}/api/files`, { method: 'POST', body: form });
+      const twoFiles = await ctx.authedFetch(`${ctx.baseUrl}/api/files`, { method: 'POST', body: form });
       assert.equal(twoFiles.status, 400);
       assert.equal((await twoFiles.json()).code, 'ONE_FILE');
 
-      const listed = await (await fetch(`${ctx.baseUrl}/api/files`)).json();
+      const listed = await (await ctx.authedFetch(`${ctx.baseUrl}/api/files`)).json();
       assert.equal(listed.files.length, 0);
       assert.deepEqual(await fsp.readdir(path.join(ctx.dataDir, 'tmp')), []);
     } finally {
+      ctx.restoreLog();
       await ctx.parcel.close();
       await fsp.rm(ctx.dataDir, { recursive: true, force: true });
     }
@@ -400,7 +559,7 @@ describe('Upload limits, persistence and real-time events', () => {
 
   test('remembers files across restarts', async () => {
     const dataDir = await makeTempDir();
-    let ctx = await startServer({ dataDir });
+    let ctx = await startAuthedServer({ dataDir });
     let keptId;
     try {
       const upload = await uploadFile(ctx.baseUrl, {
@@ -408,6 +567,7 @@ describe('Upload limits, persistence and real-time events', () => {
         type: 'text/plain',
         content: 'still here',
         device: { id: 'phone-12345678', name: 'Pixel 9', kind: 'phone' },
+        token: ctx.token,
       });
       const { file } = await upload.json();
       keptId = file.id;
@@ -416,20 +576,24 @@ describe('Upload limits, persistence and real-time events', () => {
         name: 'keep.txt',
         type: 'text/plain',
         content: 'other',
+        token: ctx.token,
       });
       await duplicate.json();
     } finally {
+      ctx.restoreLog();
       await ctx.parcel.close();
     }
 
-    // A vanished blob should be dropped on the next start.
+    // A vanished blob early in files.json should be dropped without losing later entries.
     const meta = JSON.parse(await fsp.readFile(path.join(dataDir, 'files.json'), 'utf8'));
     const gone = meta.find((item) => item.name !== 'keep.txt');
+    const kept = meta.find((item) => item.name === 'keep.txt');
+    await fsp.writeFile(path.join(dataDir, 'files.json'), JSON.stringify([gone, kept], null, 2));
     await fsp.rm(path.join(dataDir, 'files', gone.id), { force: true });
 
-    ctx = await startServer({ dataDir });
+    ctx = await startAuthedServer({ dataDir });
     try {
-      const listed = await (await fetch(`${ctx.baseUrl}/api/files`)).json();
+      const listed = await (await ctx.authedFetch(`${ctx.baseUrl}/api/files`)).json();
       assert.equal(listed.files.length, 1);
       const [restored] = listed.files;
       assert.equal(restored.id, keptId);
@@ -437,16 +601,17 @@ describe('Upload limits, persistence and real-time events', () => {
       assert.equal(restored.preview, 'text');
       assert.deepEqual(restored.uploader, { id: 'phone-12345678', name: 'Pixel 9', kind: 'phone' });
 
-      const download = await fetch(`${ctx.baseUrl}/api/files/${keptId}/download`);
+      const download = await ctx.authedFetch(`${ctx.baseUrl}/api/files/${keptId}/download`);
       assert.equal(await download.text(), 'still here');
     } finally {
+      ctx.restoreLog();
       await ctx.parcel.close();
       await fsp.rm(dataDir, { recursive: true, force: true });
     }
   });
 
   test('tracks presence and broadcasts file and rename events', async () => {
-    const ctx = await startServer();
+    const ctx = await startAuthedServer();
     const laptop = await connectWs(ctx.port);
     const phone = await connectWs(ctx.port);
     try {
@@ -501,6 +666,7 @@ describe('Upload limits, persistence and real-time events', () => {
         type: 'image/jpeg',
         content: new Uint8Array([0xff, 0xd8, 0xff, 0xe0]),
         device: { id: 'phone-abc12345', name: 'Ravi’s Pixel', kind: 'phone' },
+        token: ctx.token,
       });
       const { file } = await upload.json();
       const added = await laptop.next((msg) => msg.type === 'file:added');
@@ -511,7 +677,7 @@ describe('Upload limits, persistence and real-time events', () => {
       assert.equal(added.file.url, undefined, 'internal urls are not leaked in payloads');
 
       // Delete broadcasts file:removed.
-      const removedResponse = await fetch(`${ctx.baseUrl}/api/files/${file.id}`, {
+      const removedResponse = await ctx.authedFetch(`${ctx.baseUrl}/api/files/${file.id}`, {
         method: 'DELETE',
       });
       assert.equal(removedResponse.status, 200);
@@ -526,6 +692,7 @@ describe('Upload limits, persistence and real-time events', () => {
       );
       assert.equal(afterLeave.devices.length, 1);
     } finally {
+      ctx.restoreLog();
       await laptop.close();
       await phone.close();
       await ctx.parcel.close();
@@ -560,6 +727,9 @@ describe('Upload limits, persistence and real-time events', () => {
       assert.equal(presence.devices[0].kind, 'desktop');
       assert.equal(presence.devices[0].name, 'Laptop');
       assert.match(presence.devices[0].id, /^[A-Za-z0-9_-]{8,64}$/);
+      assert.equal(presence.devices[0].pin, undefined);
+      assert.equal(presence.devices[0].token, undefined);
+      assert.equal(presence.devices[0].authenticated, undefined);
       client.send({ type: 'ping' });
       const pong = await client.next((msg) => msg.type === 'pong');
       assert.equal(pong.type, 'pong');
@@ -567,6 +737,223 @@ describe('Upload limits, persistence and real-time events', () => {
       await client.close();
       await ctx.parcel.close();
       await fsp.rm(ctx.dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('authenticates devices with PIN, reconnects with token, and handles invalid tokens safely', async () => {
+    const capturedPins = [];
+    const originalLog = console.log;
+    console.log = (...args) => {
+      const line = args.join(' ');
+      const match = line.match(/Device PIN .*?:\s*(\d{6})/);
+      if (match) capturedPins.push(match[1]);
+      else originalLog(...args);
+    };
+
+    const ctx = await startServer({ quiet: false });
+    const device = { id: 'auth-device-11111', name: 'Test Phone', kind: 'phone' };
+    let client;
+    let reconnected;
+    let imposter;
+    let brute;
+    try {
+      client = await connectWs(ctx.port);
+      // Supplying an unknown token must not crash the server.
+      client.send({ type: 'hello', device, token: 'nonexistent-token' });
+      const authReq = await client.next((msg) => msg.type === 'auth:request');
+      assert.equal(authReq.pin, undefined, 'PIN must not be leaked to the client');
+
+      const presence = await client.next((msg) => msg.type === 'presence');
+      assert.equal(presence.devices[0].pin, undefined);
+      assert.equal(presence.devices[0].token, undefined);
+      assert.equal(presence.devices[0].authenticated, undefined);
+
+      assert.equal(capturedPins.length, 1);
+      const pin = capturedPins[0];
+
+      // Wrong PIN keeps the socket open and reports attempts left.
+      client.send({ type: 'auth:verify', pin: pin === '000000' ? '111111' : '000000' });
+      const wrong = await client.next((msg) => msg.type === 'auth:failed');
+      assert.equal(wrong.attemptsLeft, 4);
+
+      // Valid PIN issues a token.
+      client.send({ type: 'auth:verify', pin });
+      const success = await client.next((msg) => msg.type === 'auth:success');
+      assert.ok(success.token);
+
+      // Renaming keeps the device authenticated without triggering another auth:request.
+      const reqCountBeforeRename = client.messages.filter((m) => m.type === 'auth:request').length;
+      client.send({ type: 'rename', device: { name: 'Renamed Phone' } });
+      await client.next(
+        (msg) => msg.type === 'presence' && msg.devices.some((d) => d.name === 'Renamed Phone')
+      );
+      assert.equal(
+        client.messages.filter((m) => m.type === 'auth:request').length,
+        reqCountBeforeRename
+      );
+
+      // Reconnecting with the same device id and valid token succeeds without a new PIN.
+      reconnected = await connectWs(ctx.port);
+      reconnected.send({ type: 'hello', device, token: success.token });
+      const resumed = await reconnected.next((msg) => msg.type === 'auth:success');
+      assert.equal(resumed.token, success.token);
+      assert.equal(
+        reconnected.messages.filter((m) => m.type === 'auth:request').length,
+        0
+      );
+
+      // A different device id cannot hijack another device's token.
+      imposter = await connectWs(ctx.port);
+      imposter.send({
+        type: 'hello',
+        device: { id: 'other-device-22222', name: 'Other', kind: 'laptop' },
+        token: success.token,
+      });
+      await imposter.next((msg) => msg.type === 'auth:request');
+
+      // Five invalid attempts close the socket.
+      brute = await connectWs(ctx.port);
+      brute.send({
+        type: 'hello',
+        device: { id: 'brute-device-33333', name: 'Brute', kind: 'laptop' },
+      });
+      await brute.next((msg) => msg.type === 'auth:request');
+      const brutePin = capturedPins[capturedPins.length - 1];
+      const wrongPin = brutePin === '000000' ? '111111' : '000000';
+      const closedPromise = new Promise((resolve) => brute.ws.once('close', resolve));
+      for (let i = 0; i < 5; i += 1) {
+        brute.send({ type: 'auth:verify', pin: wrongPin });
+      }
+      await closedPromise;
+      const failedMsgs = brute.messages.filter((m) => m.type === 'auth:failed');
+      assert.equal(failedMsgs.length, 5);
+      assert.equal(failedMsgs[4].attemptsLeft, 0);
+    } finally {
+      console.log = originalLog;
+      await client?.close();
+      await reconnected?.close();
+      await imposter?.close();
+      await brute?.close();
+      await ctx.parcel.close();
+      await fsp.rm(ctx.dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('lists connected and token-holding devices and revokes access immediately', async () => {
+    const ctx = await startAuthedServer();
+    let phone;
+    let laptop;
+    try {
+      // Wait briefly for the server to process the closed auth socket from startAuthedServer.
+      let initialList = ctx.parcel.listDevices();
+      const deadline = Date.now() + 1000;
+      while (initialList[0]?.online && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+        initialList = ctx.parcel.listDevices();
+      }
+      assert.equal(initialList.length, 1);
+      assert.equal(initialList[0].id, 'test-auth-device-1');
+      assert.equal(initialList[0].online, false);
+      assert.equal(initialList[0].hasToken, true);
+
+      // Revoking offline token-holding device blocks HTTP access immediately
+      const revokeOffline = ctx.parcel.revokeDevice('test-auth-device-1');
+      assert.equal(revokeOffline.ok, true);
+      assert.equal(revokeOffline.revokedToken, true);
+      assert.equal(revokeOffline.closedSockets, 0);
+      const afterOfflineRevoke = await ctx.authedFetch(`${ctx.baseUrl}/api/files`);
+      assert.equal(afterOfflineRevoke.status, 401);
+
+      // Connect two online devices and authenticate the phone
+      phone = await connectWs(ctx.port);
+      laptop = await connectWs(ctx.port);
+      const phoneDevice = { id: 'phone-revoke-1111', name: 'Pixel 9', kind: 'phone' };
+      const laptopDevice = { id: 'laptop-stay-2222', name: 'ThinkPad', kind: 'laptop' };
+
+      const startLen = ctx.capturedPins.length;
+      phone.send({ type: 'hello', device: phoneDevice });
+      await phone.next((msg) => msg.type === 'auth:request');
+      const phonePin = ctx.capturedPins[startLen];
+      phone.send({ type: 'auth:verify', pin: phonePin });
+      const phoneAuth = await phone.next((msg) => msg.type === 'auth:success');
+
+      laptop.send({ type: 'hello', device: laptopDevice });
+      await laptop.next((msg) => msg.type === 'presence' && msg.devices.length === 2);
+
+      const listNow = ctx.parcel.listDevices();
+      assert.equal(listNow.length, 2);
+      assert.equal(listNow[0].id, phoneDevice.id);
+      assert.equal(listNow[0].online, true);
+      assert.equal(listNow[0].authenticated, true);
+      assert.equal(listNow[1].id, laptopDevice.id);
+      assert.equal(listNow[1].online, true);
+      assert.equal(listNow[1].authenticated, false);
+
+      // Revoke the phone while online
+      const closedPromise = new Promise((resolve) => phone.ws.once('close', resolve));
+      const revokeOnline = ctx.parcel.revokeDevice(phoneDevice.id);
+      assert.equal(revokeOnline.ok, true);
+      assert.equal(revokeOnline.revokedToken, true);
+      assert.equal(revokeOnline.closedSockets, 1);
+
+      const revokedMsg = await phone.next((msg) => msg.type === 'auth:revoked');
+      assert.match(revokedMsg.reason, /revoked/i);
+      await closedPromise;
+
+      // Remaining laptop receives updated presence without the revoked phone
+      const updatedPresence = await laptop.next(
+        (msg) => msg.type === 'presence' && msg.devices.every((d) => d.id !== phoneDevice.id)
+      );
+      assert.equal(updatedPresence.devices.length, 1);
+
+      // Phone's token is now rejected on /api/files
+      const blockedRes = await fetch(`${ctx.baseUrl}/api/files`, {
+        headers: { Authorization: `Bearer ${phoneAuth.token}` },
+      });
+      assert.equal(blockedRes.status, 401);
+
+      // Revoking unknown device returns ok: false
+      assert.equal(ctx.parcel.revokeDevice('does-not-exist').ok, false);
+    } finally {
+      ctx.restoreLog();
+      await phone?.close();
+      await laptop?.close();
+      await ctx.parcel.close();
+      await fsp.rm(ctx.dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Device Manager CLI renderer', () => {
+  test('renders aligned box views for list, action, and confirm states', () => {
+    const sample = [
+      { id: 'phone-11111111', name: 'Pixel 9 Pro', kind: 'phone', online: true, authenticated: true, hasToken: true },
+      { id: 'laptop-22222222', name: 'Work Laptop', kind: 'laptop', online: false, authenticated: false, hasToken: true },
+    ];
+    for (const view of [
+      renderDeviceManagerView({ devices: sample, mode: 'list', selectedIndex: 0, columns: 82 }),
+      renderDeviceManagerView({ devices: [], mode: 'list', columns: 70 }),
+      renderDeviceManagerView({
+        devices: sample,
+        mode: 'action',
+        targetDevice: sample[0],
+        actionIndex: 0,
+        columns: 82,
+      }),
+      renderDeviceManagerView({
+        devices: sample,
+        mode: 'confirm',
+        targetDevice: sample[0],
+        confirmIndex: 1,
+        statusMessage: 'Revoked access for Pixel 9 Pro',
+        statusTone: 'success',
+        columns: 82,
+      }),
+    ]) {
+      const boxLines = view.split('\n').filter((line) => line.trim().length > 0);
+      const widths = new Set(boxLines.map((line) => visibleLength(line)));
+      assert.equal(widths.size, 1, `Expected uniform box border width, got ${[...widths].join(', ')}`);
+      assert.match(stripAnsi(view), /PARCEL · DEVICE MANAGER/);
     }
   });
 });

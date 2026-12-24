@@ -11,7 +11,7 @@ import {
   kindLabel,
   loadDevice,
   loadStoredDevice,
-  saveDevice,
+  saveDeviceInfo,
   timeAgo,
   truncate,
 } from './utils.js';
@@ -67,7 +67,31 @@ const els = {
   previewDownload: $('previewDownload'),
   previewBody: $('previewBody'),
   previewFoot: $('previewFoot'),
+  authScreen: $('authScreen'),
+  authForm: $('authForm'),
+  authPinInput: $('authPinInput'),
+  authSubmitBtn: $('authSubmitBtn'),
+  authError: $('authError'),
 };
+
+const ACCESS_TOKEN_KEY = 'parcel.accessToken';
+
+function loadAccessToken() {
+  try {
+    return localStorage.getItem(ACCESS_TOKEN_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+function saveAccessToken(token) {
+  try {
+    if (token) localStorage.setItem(ACCESS_TOKEN_KEY, token);
+    else localStorage.removeItem(ACCESS_TOKEN_KEY);
+  } catch {
+    // Ignore storage errors in private browsing modes.
+  }
+}
 
 const state = {
   device: loadDevice(),
@@ -96,6 +120,10 @@ const state = {
   deleteBusy: false,
   previewFileId: null,
   previewTextTruncated: false,
+  isAuthenticated: false,
+  accessToken: loadAccessToken(),
+  httpSessionReady: false,
+  revoked: false,
 };
 
 let uploadsRunning = false;
@@ -114,7 +142,6 @@ function init() {
   renderDevices();
   bindEvents();
   loadInfo();
-  loadFiles();
   connectSocket();
   window.setInterval(onTick, 60_000);
 }
@@ -122,6 +149,162 @@ function init() {
 function applyDeviceToUI() {
   els.deviceChipIcon.className = `ph ph-${deviceIcon(state.device.kind)}`;
   els.deviceChipName.textContent = state.device.name;
+}
+
+// Authentication functions
+
+function showAuthError(message) {
+  if (!els.authError) return;
+  els.authError.textContent = message || '';
+  els.authError.hidden = !message;
+  if (els.authPinInput) {
+    if (message) els.authPinInput.setAttribute('aria-invalid', 'true');
+    else els.authPinInput.removeAttribute('aria-invalid');
+  }
+}
+
+function showAuthScreen() {
+  if (!els.authScreen) return;
+  els.authScreen.hidden = false;
+  showAuthError('');
+  if (els.authSubmitBtn) {
+    els.authSubmitBtn.textContent = state.revoked ? 'Request new code' : 'Verify device';
+  }
+  if (els.authPinInput) {
+    els.authPinInput.disabled = state.revoked;
+    els.authPinInput.value = '';
+    els.authPinInput.removeAttribute('data-pin');
+    if (!state.revoked) {
+      window.setTimeout(() => {
+        try {
+          els.authPinInput.focus();
+        } catch {
+          // Ignore focus errors.
+        }
+      }, 30);
+    }
+  }
+  syncModalLock();
+}
+
+function hideAuthScreen() {
+  if (!els.authScreen) return;
+  els.authScreen.hidden = true;
+  showAuthError('');
+  if (els.authPinInput) els.authPinInput.disabled = false;
+  if (els.authSubmitBtn) els.authSubmitBtn.textContent = 'Verify device';
+  syncModalLock();
+}
+
+function handleSendAuth(event) {
+  if (event) event.preventDefault();
+  if (state.revoked) {
+    state.revoked = false;
+    state.reconnectAttempt = 0;
+    showAuthScreen();
+    connectSocket();
+    return;
+  }
+  const pin = (els.authPinInput ? els.authPinInput.value : '').trim();
+  if (!/^\d{6}$/.test(pin)) {
+    showAuthError('Enter the 6-digit code shown in the server terminal.');
+    els.authPinInput?.focus();
+    return;
+  }
+  showAuthError('');
+  const sent = sendSocket({ type: 'auth:verify', pin });
+  if (!sent) {
+    showAuthError('Not connected to the server yet. Wait a moment and try again.');
+  }
+}
+
+function authHeaders(extra = {}) {
+  const headers = { ...extra };
+  if (state.accessToken) headers.Authorization = `Bearer ${state.accessToken}`;
+  return headers;
+}
+
+async function syncHttpSession(token) {
+  if (!token) return false;
+  try {
+    const response = await fetch('/api/auth/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token, deviceId: state.device.id }),
+      cache: 'no-store',
+    });
+    if (!response.ok) return false;
+    state.httpSessionReady = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function clearHttpSession() {
+  state.httpSessionReady = false;
+  fetch('/api/auth/logout', { method: 'POST', cache: 'no-store' }).catch(() => {});
+}
+
+function handleUnauthorized(message = 'Verify this device to access shared files.') {
+  state.isAuthenticated = false;
+  state.accessToken = null;
+  state.httpSessionReady = false;
+  saveAccessToken(null);
+  clearHttpSession();
+  showAuthScreen();
+  showAuthError(message);
+}
+
+function handleRevoked(reason = 'Access was revoked from the host terminal.') {
+  state.revoked = true;
+  state.isAuthenticated = false;
+  state.accessToken = null;
+  state.httpSessionReady = false;
+  state.files = [];
+  state.filesLoaded = false;
+  saveAccessToken(null);
+  clearHttpSession();
+  if (els.previewDialog?.open) els.previewDialog.close();
+  if (els.confirmDialog?.open) els.confirmDialog.close();
+  window.clearTimeout(state.reconnectTimer);
+  state.reconnectTimer = null;
+  renderFiles();
+  showAuthScreen();
+  showAuthError(reason);
+  toast(reason, { iconName: 'warning-circle', type: 'error', timeout: 5000 });
+}
+
+async function handleAuthSuccess(token) {
+  const wasAuthenticated = state.isAuthenticated;
+  state.isAuthenticated = true;
+  if (typeof token === 'string' && token) {
+    state.accessToken = token;
+    saveAccessToken(token);
+  }
+  const activeToken = state.accessToken;
+  const sessionOk = await syncHttpSession(activeToken);
+  if (!sessionOk) {
+    handleUnauthorized('Could not start a verified session. Please try again.');
+    return;
+  }
+  hideAuthScreen();
+  if (!wasAuthenticated) {
+    toast('Device verified', { iconName: 'check' });
+  }
+  renderDevices();
+  if (state.filesLoaded) loadFiles({ silent: true });
+  else if (!state.filesLoading) loadFiles();
+}
+
+function handleAuthFailed(message) {
+  const reason = message?.reason || 'Invalid PIN. Please try again.';
+  showAuthError(reason);
+  toast(reason, { iconName: 'warning-circle', type: 'error' });
+  if (els.authPinInput) {
+    els.authPinInput.value = '';
+    els.authPinInput.focus();
+  }
 }
 
 function onTick() {
@@ -137,7 +320,8 @@ function onTick() {
 /* -------------------------------------------------------------------------- */
 
 function syncModalLock() {
-  const anyOpen = Boolean(document.querySelector('dialog[open]'));
+  const authOpen = Boolean(els.authScreen && !els.authScreen.hidden);
+  const anyOpen = authOpen || Boolean(document.querySelector('dialog[open]'));
   document.body.classList.toggle('has-modal', anyOpen);
 }
 
@@ -336,8 +520,7 @@ function handleRenameSubmit(event) {
     return;
   }
   const previous = state.device.name;
-  state.device = { ...state.device, name };
-  saveDevice(state.device);
+  state.device = saveDeviceInfo({ name }, state.device);
   applyDeviceToUI();
   renderDevices();
   if (name !== previous) {
@@ -448,10 +631,16 @@ function connectSocket() {
     if (state.ws !== ws) return;
     state.wsConnected = true;
     state.reconnectAttempt = 0;
-    sendSocket({ type: 'hello', device: { ...state.device } });
+
+    const hello = { type: 'hello', device: { ...state.device } };
+    if (state.accessToken) hello.token = state.accessToken;
+    sendSocket(hello);
+
     setNetState('live');
-    if (state.filesLoaded) loadFiles({ silent: true });
-    else if (!state.filesLoading) loadFiles();
+    if (state.httpSessionReady) {
+      if (state.filesLoaded) loadFiles({ silent: true });
+      else if (!state.filesLoading) loadFiles();
+    }
     if (state.infoLoaded) loadInfo({ silent: true });
     else if (!state.infoLoading) loadInfo();
     renderDevices();
@@ -466,12 +655,27 @@ function connectSocket() {
       return;
     }
     if (!message || typeof message !== 'object') return;
+
     if (message.type === 'presence') {
       handlePresence(Array.isArray(message.devices) ? message.devices : []);
     } else if (message.type === 'file:added') {
       handleFileAdded(message.file);
     } else if (message.type === 'file:removed') {
       handleFileRemoved(message.id);
+    } else if (message.type === 'auth:request') {
+      // Server rejected any saved token or requires a fresh PIN verification.
+      state.isAuthenticated = false;
+      state.accessToken = null;
+      state.httpSessionReady = false;
+      saveAccessToken(null);
+      clearHttpSession();
+      showAuthScreen();
+    } else if (message.type === 'auth:success') {
+      handleAuthSuccess(message.token);
+    } else if (message.type === 'auth:failed') {
+      handleAuthFailed(message);
+    } else if (message.type === 'auth:revoked') {
+      handleRevoked(message.reason);
     }
   });
 
@@ -482,6 +686,10 @@ function connectSocket() {
     state.devices = [];
     state.presenceInitialized = false;
     renderDevices();
+    if (state.revoked) {
+      setNetState('offline');
+      return;
+    }
     scheduleReconnect();
   });
 
@@ -495,7 +703,7 @@ function connectSocket() {
 }
 
 function scheduleReconnect() {
-  if (state.reconnectTimer) return;
+  if (state.reconnectTimer || state.revoked) return;
   state.reconnectAttempt = Math.min(state.reconnectAttempt + 1, 12);
   setNetState(navigator.onLine === false ? 'offline' : 'reconnecting');
   const delay = Math.min(600 + state.reconnectAttempt * 450, 5000);
@@ -567,6 +775,11 @@ function bindEvents() {
     els.renameInput.removeAttribute('aria-invalid');
   });
   els.copyUrlBtn.addEventListener('click', handleCopyUrl);
+  if (els.authForm) els.authForm.addEventListener('submit', handleSendAuth);
+  else if (els.authSubmitBtn) els.authSubmitBtn.addEventListener('click', handleSendAuth);
+  if (els.authPinInput) {
+    els.authPinInput.addEventListener('input', () => showAuthError(''));
+  }
 
   els.filterRow.addEventListener('click', (event) => {
     const button = event.target.closest('[data-filter]');
@@ -615,13 +828,13 @@ function bindEvents() {
 
   // Reconnect when the tab wakes up or the network returns.
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) return;
+    if (document.hidden || state.revoked) return;
     if (!state.ws && !state.reconnectTimer) connectSocket();
     if (state.ws && state.ws.readyState === WebSocket.CLOSED) connectSocket();
     renderFiles();
   });
   window.addEventListener('online', () => {
-    if (!state.ws) {
+    if (!state.ws && !state.revoked) {
       window.clearTimeout(state.reconnectTimer);
       state.reconnectTimer = null;
       connectSocket();
@@ -631,15 +844,19 @@ function bindEvents() {
     if (!state.wsConnected) setNetState('offline');
   });
 
-  // Sync device name if another tab on this device renames it.
+  // Sync device name and auth token across tabs on this device.
   window.addEventListener('storage', (event) => {
+    if (event.key === ACCESS_TOKEN_KEY) {
+      state.accessToken = event.newValue || null;
+      return;
+    }
     if (event.key !== DEVICE_KEY) return;
     const updated = loadStoredDevice();
     if (!updated || updated.id !== state.device.id || updated.name === state.device.name) return;
     state.device = { ...state.device, name: updated.name };
     applyDeviceToUI();
     renderDevices();
-    sendSocket({ type: 'hello', device: { ...state.device } });
+    sendSocket({ type: 'rename', device: { name: updated.name } });
   });
 
   // Press "/" to jump to search.
@@ -677,7 +894,15 @@ async function loadFiles({ silent = false } = {}) {
     renderFiles();
   }
   try {
-    const response = await fetch('/api/files', { cache: 'no-store' });
+    const response = await fetch('/api/files', {
+      cache: 'no-store',
+      headers: authHeaders(),
+    });
+    if (response.status === 401) {
+      state.filesLoading = false;
+      handleUnauthorized();
+      return;
+    }
     if (!response.ok) throw new Error('files failed');
     const data = await response.json();
     state.files = Array.isArray(data.files)
@@ -1083,7 +1308,14 @@ async function handleConfirmDelete() {
   els.confirmError.hidden = true;
 
   try {
-    const response = await fetch(`/api/files/${encodeURIComponent(file.id)}`, { method: 'DELETE' });
+    const response = await fetch(`/api/files/${encodeURIComponent(file.id)}`, {
+      method: 'DELETE',
+      headers: authHeaders(),
+    });
+    if (response.status === 401) {
+      handleUnauthorized();
+      throw new Error('Authentication required. Please verify this device.');
+    }
     if (!response.ok && response.status !== 404) {
       let message = 'Couldn’t remove that file. Check the connection and try again.';
       try {
@@ -1159,9 +1391,15 @@ async function loadTextPreview(file, token) {
       return;
     }
     const response = await fetch(rawUrl(file.id), {
-      headers: { Range: 'bytes=0-204799' },
+      headers: authHeaders({ Range: 'bytes=0-204799' }),
       cache: 'no-store',
     });
+    if (response.status === 401) {
+      if (token !== textPreviewToken || state.previewFileId !== file.id) return;
+      els.previewDialog.close();
+      handleUnauthorized();
+      return;
+    }
     if (response.status !== 200 && response.status !== 206) throw new Error('text preview failed');
     const text = await response.text();
     if (token !== textPreviewToken || state.previewFileId !== file.id || !els.previewDialog.open) return;
@@ -1443,6 +1681,7 @@ function sendUpload(task) {
     form.append('deviceKind', state.device.kind);
 
     xhr.open('POST', '/api/files', true);
+    if (state.accessToken) xhr.setRequestHeader('Authorization', `Bearer ${state.accessToken}`);
     xhr.responseType = 'json';
 
     xhr.upload.addEventListener('progress', (event) => {
@@ -1464,7 +1703,10 @@ function sendUpload(task) {
         return;
       }
       let message = body?.error;
-      if (!message) {
+      if (xhr.status === 401) {
+        handleUnauthorized();
+        message = message || 'Authentication required. Please verify this device.';
+      } else if (!message) {
         if (xhr.status === 413) message = 'That file is too large for Parcel.';
         else if (xhr.status === 0) message = 'Could not reach the laptop. Check Wi-Fi and try again.';
         else message = `Upload failed (${xhr.status}). Try again.`;

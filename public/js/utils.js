@@ -203,9 +203,7 @@ export function loadDevice() {
     // localStorage can be blocked in private modes; a fresh identity still works.
   }
   const profile = detectDeviceProfile();
-  const device = { id: makeDeviceId(), name: profile.name, kind: profile.kind };
-  saveDevice(device);
-  return device;
+  return saveDeviceInfo({ id: makeDeviceId(), name: profile.name, kind: profile.kind });
 }
 
 export function loadStoredDevice() {
@@ -218,12 +216,34 @@ export function loadStoredDevice() {
   }
 }
 
-export function saveDevice(device) {
+export function saveDeviceInfo(updates, base = null) {
+  const existing = base && typeof base === 'object' ? base : loadStoredDevice();
+  const needsProfile =
+    !(updates?.name ?? existing?.name) || !(updates?.kind ?? existing?.kind);
+  const profile = needsProfile
+    ? detectDeviceProfile()
+    : { kind: 'desktop', name: 'Desktop' };
+  const merged = {
+    id: updates?.id ?? existing?.id ?? makeDeviceId(),
+    name: updates?.name ?? existing?.name ?? profile.name,
+    kind: updates?.kind ?? existing?.kind ?? profile.kind,
+  };
+  const normalized = normalizeStoredDevice(merged) || {
+    id: makeDeviceId(),
+    name: String(merged.name || profile.name).replace(/\s+/g, ' ').trim().slice(0, 40) || profile.name,
+    kind: ['phone', 'tablet', 'laptop', 'desktop'].includes(merged.kind) ? merged.kind : profile.kind,
+  };
+  const record = { ...normalized, updatedAt: new Date().toISOString() };
   try {
-    localStorage.setItem(DEVICE_KEY, JSON.stringify(device));
+    localStorage.setItem(DEVICE_KEY, JSON.stringify(record));
   } catch {
     // Keep the in-memory identity when storage is unavailable.
   }
+  return normalized;
+}
+
+export function saveDevice(device) {
+  return saveDeviceInfo(device);
 }
 
 export async function copyText(text) {
