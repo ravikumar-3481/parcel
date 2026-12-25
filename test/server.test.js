@@ -9,10 +9,16 @@ import WebSocket from 'ws';
 import {
   cleanFilename,
   createParcelServer,
+  isDeviceNameUnique,
   listLanAddresses,
   pickPrimaryAddress,
 } from '../server.js';
-import { DEVICE_KEY, loadStoredDevice, saveDeviceInfo } from '../public/js/utils.js';
+import {
+  DEVICE_KEY,
+  isDeviceNameUnique as isClientDeviceNameUnique,
+  loadStoredDevice,
+  saveDeviceInfo,
+} from '../public/js/utils.js';
 import { renderDeviceManagerView, stripAnsi, visibleLength } from '../cli/devices.js';
 
 async function makeTempDir(prefix = 'parcel-test-') {
@@ -470,6 +476,9 @@ describe('Parcel server', () => {
     assert.equal(page.headers.get('referrer-policy'), 'no-referrer');
     const html = await page.text();
     assert.match(html, /Parcel/);
+    const nameIdx = html.indexOf('id="authDeviceNameInput"');
+    const pinIdx = html.indexOf('id="authPinInput"');
+    assert.ok(nameIdx > -1 && pinIdx > -1 && nameIdx < pinIdx, 'Device name field must appear above PIN field');
 
     const deepLink = await fetch(`${ctx.baseUrl}/some/unknown/path`, {
       headers: { Accept: 'text/html' },
@@ -920,6 +929,127 @@ describe('Upload limits, persistence and real-time events', () => {
       await laptop?.close();
       await ctx.parcel.close();
       await fsp.rm(ctx.dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('enforces unique device names during auth, rename, offline reservation, and upload attribution', async () => {
+    const ctx = await startAuthedServer();
+    let devA;
+    let devB;
+    try {
+      // Initial device from startAuthedServer holds "Test laptop" offline with an active token.
+      assert.equal(ctx.parcel.isDeviceNameUnique('test laptop'), false);
+      assert.equal(ctx.parcel.isDeviceNameUnique('Test laptop', 'test-auth-device-1'), true);
+      assert.equal(ctx.parcel.findDeviceByName('TEST LAPTOP')?.id, 'test-auth-device-1');
+
+      // Device A connects with a colliding default name ("Test laptop").
+      const startLenA = ctx.capturedPins.length;
+      devA = await connectWs(ctx.port);
+      devA.send({
+        type: 'hello',
+        device: { id: 'device-unique-aaaa', name: 'Test laptop', kind: 'laptop' },
+      });
+      const authReqA = await devA.next((msg) => msg.type === 'auth:request');
+      assert.equal(authReqA.nameConflict, true);
+      const pinA = ctx.capturedPins[startLenA];
+
+      // Blank device name fails without consuming a PIN attempt.
+      devA.send({ type: 'auth:verify', pin: '000000', deviceName: '   ' });
+      const blankErr = await devA.next((msg) => msg.type === 'auth:failed' && msg.code === 'DEVICE_NAME_REQUIRED');
+      assert.equal(blankErr.field, 'deviceName');
+
+      // Duplicate name (case-insensitive) fails without consuming a PIN attempt.
+      devA.send({ type: 'auth:verify', pin: '000000', deviceName: '  test   LAPTOP ' });
+      const takenErr = await devA.next((msg) => msg.type === 'auth:failed' && msg.code === 'DEVICE_NAME_TAKEN');
+      assert.equal(takenErr.field, 'deviceName');
+
+      // Wrong PIN still has all 4 attempts remaining (0 burned by name errors).
+      devA.send({
+        type: 'auth:verify',
+        pin: pinA === '000000' ? '111111' : '000000',
+        deviceName: 'Desk Mac',
+      });
+      const wrongPin = await devA.next((msg) => msg.type === 'auth:failed' && msg.field === 'pin');
+      assert.equal(wrongPin.attemptsLeft, 4);
+
+      // Unique name + valid PIN verifies and returns the verified device identity.
+      devA.send({ type: 'auth:verify', pin: pinA, deviceName: 'Desk Mac' });
+      const authOkA = await devA.next((msg) => msg.type === 'auth:success');
+      assert.deepEqual(authOkA.device, {
+        id: 'device-unique-aaaa',
+        name: 'Desk Mac',
+        kind: 'laptop',
+      });
+      assert.equal(ctx.parcel.findDeviceByName('desk mac')?.id, 'device-unique-aaaa');
+
+      // Upload from devA uses the authoritative verified unique name even if form sends a stale name.
+      const uploadRes = await uploadFile(ctx.baseUrl, {
+        name: 'from-desk.txt',
+        type: 'text/plain',
+        content: 'hello',
+        device: { id: 'device-unique-aaaa', name: 'Stale Name', kind: 'laptop' },
+        token: authOkA.token,
+      });
+      assert.equal(uploadRes.status, 201);
+      const { file } = await uploadRes.json();
+      assert.equal(file.uploader.name, 'Desk Mac');
+
+      // Device B connects, tries to verify with Desk Mac (taken), then verifies with Studio Phone.
+      const startLenB = ctx.capturedPins.length;
+      devB = await connectWs(ctx.port);
+      devB.send({
+        type: 'hello',
+        device: { id: 'device-unique-bbbb', name: 'Studio Phone', kind: 'phone' },
+      });
+      await devB.next((msg) => msg.type === 'auth:request');
+      const pinB = ctx.capturedPins[startLenB];
+
+      devB.send({ type: 'auth:verify', pin: pinB, deviceName: 'desk mac' });
+      const takenB = await devB.next((msg) => msg.type === 'auth:failed' && msg.code === 'DEVICE_NAME_TAKEN');
+      assert.equal(takenB.field, 'deviceName');
+
+      devB.send({ type: 'auth:verify', pin: pinB, deviceName: 'Studio Phone' });
+      const authOkB = await devB.next((msg) => msg.type === 'auth:success');
+      assert.equal(authOkB.device.name, 'Studio Phone');
+
+      // Rename rejects duplicate names and empty names, allows unique names.
+      devB.send({ type: 'rename', device: { name: 'DESK MAC' } });
+      const renameTaken = await devB.next((msg) => msg.type === 'rename:failed' && msg.code === 'DEVICE_NAME_TAKEN');
+      assert.equal(renameTaken.currentName, 'Studio Phone');
+
+      devB.send({ type: 'rename', device: { name: 'Field Phone' } });
+      const renameOk = await devB.next((msg) => msg.type === 'rename:success');
+      assert.equal(renameOk.device.name, 'Field Phone');
+      assert.equal(ctx.parcel.isDeviceNameUnique('Studio Phone'), true);
+      assert.equal(ctx.parcel.isDeviceNameUnique('Field Phone'), false);
+
+      // Revoking the offline initial device frees its name.
+      ctx.parcel.revokeDevice('test-auth-device-1');
+      assert.equal(ctx.parcel.isDeviceNameUnique('Test laptop'), true);
+    } finally {
+      ctx.restoreLog();
+      await devA?.close();
+      await devB?.close();
+      await ctx.parcel.close();
+      await fsp.rm(ctx.dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('isDeviceNameUnique', () => {
+  test('checks uniqueness case-insensitively with whitespace normalization and self-exclusion', () => {
+    const existing = [
+      { id: 'dev-1', name: 'Ravi’s Phone' },
+      { id: 'dev-2', name: 'Work Laptop' },
+    ];
+    for (const fn of [isDeviceNameUnique, isClientDeviceNameUnique]) {
+      assert.equal(fn('', existing), false);
+      assert.equal(fn('   ', existing), false);
+      assert.equal(fn('Work Laptop', existing), false);
+      assert.equal(fn('  work   laptop ', existing), false);
+      assert.equal(fn('Work Laptop', existing, 'dev-2'), true);
+      assert.equal(fn('Work Laptop', existing, 'dev-1'), false);
+      assert.equal(fn('Studio iPad', existing), true);
     }
   });
 });

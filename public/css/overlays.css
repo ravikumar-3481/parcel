@@ -547,7 +547,12 @@ body.is-dragging .drag-veil-card {
   margin-top: 14px;
 }
 
+.auth-body > .field:first-child {
+  margin-top: 0;
+}
+
 .auth-pin-display {
+  margin-top: 18px;
   padding: 10px 12px;
   border: 1px solid var(--line);
   border-radius: 13px;

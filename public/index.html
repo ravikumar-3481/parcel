@@ -60,6 +60,19 @@
           <p>Parcel requires a one-time code to connect devices on this network.</p>
         </header>
         <form class="auth-body" id="authForm" novalidate>
+          <div class="field">
+            <label for="authDeviceNameInput">Device name</label>
+            <input
+              type="text"
+              id="authDeviceNameInput"
+              maxlength="40"
+              autocomplete="off"
+              placeholder="e.g. Ravi’s phone"
+              aria-label="Enter a unique device name"
+            />
+            <p class="field-hint">Choose a unique name to identify this device (up to 40 characters).</p>
+            <p class="field-error" id="authDeviceNameError" role="alert" hidden></p>
+          </div>
           <p class="auth-pin-display" id="authPinLabel">
             Enter the 6-digit code shown in the server terminal for this device.
           </p>

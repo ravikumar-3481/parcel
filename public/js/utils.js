@@ -165,6 +165,26 @@ export function detectDeviceProfile() {
   return small ? { kind: 'phone', name: 'Phone' } : { kind: 'desktop', name: 'Desktop' };
 }
 
+export function normalizeDeviceNameKey(name) {
+  return String(name ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 40)
+    .toLowerCase();
+}
+
+export function isDeviceNameUnique(name, existingDevices = [], excludeDeviceId = null) {
+  const key = normalizeDeviceNameKey(name);
+  if (!key) return false;
+  for (const device of existingDevices) {
+    if (!device || typeof device !== 'object') continue;
+    if (excludeDeviceId && device.id === excludeDeviceId) continue;
+    if (normalizeDeviceNameKey(device.name) === key) return false;
+  }
+  return true;
+}
+
 export function makeDeviceId() {
   try {
     if (globalThis.crypto?.randomUUID) {

@@ -4,13 +4,37 @@
 
 ## Quick start
 
-You need [Node.js](https://nodejs.org/) 20 or newer on the laptop.
+You need [Node.js](https://nodejs.org/) 20 or newer on the laptop. Phones and tablets need nothing — they join from the browser.
 
-```powershell
-cd D:\projects\parcel
+### Windows
+
+1. [Download the ZIP](https://github.com/ravikumar-3481/parcel/archive/refs/heads/main.zip) and extract it anywhere.
+2. Open the extracted `parcel-main` folder and double-click **`start.bat`**.
+
+`start.bat` starts Parcel from its own folder, so there is no `cd` step and it works wherever you put the folder. On the first run it installs dependencies automatically, then prints the two addresses and a QR code. You can also call it by path from any Command Prompt window:
+
+```bat
+"%USERPROFILE%\Downloads\parcel-main\start.bat"
+```
+
+### macOS and Linux
+
+Download and extract the ZIP (or clone the repo), then start Parcel from inside the folder with `sh start.sh` — it installs dependencies on the first run, just like `start.bat`:
+
+```sh
+sh start.sh
+```
+
+Prefer npm directly? That works too:
+
+```sh
+git clone https://github.com/ravikumar-3481/parcel.git
+cd parcel
 npm install
 npm start
 ```
+
+### Join from your phone
 
 The terminal prints two addresses (and a QR code you can scan with your phone camera):
 
@@ -21,9 +45,9 @@ The terminal prints two addresses (and a QR code you can scan with your phone ca
 
 1. Open the **laptop address** in your laptop browser.
 2. Put your phone on the **same Wi-Fi** and scan the QR code in the terminal — or with the code in the page's "Bring in another device" card — or type the **phone address** into the phone browser.
-3. Drop files on either screen. They show up on both devices right away.
+3. Enter the 6-digit code the terminal shows for the new device. After that, drop files on either screen and they show up on both devices right away.
 
-Keep the terminal window open while sharing. Press `Ctrl+C` to stop — files stay saved in the `data/` folder for next time.
+Keep the launcher window open while sharing. Press `Ctrl+C` to stop — files stay saved in the `data/` folder for next time.
 
 ## What you get
 
@@ -72,12 +96,14 @@ To reset the shelf completely, stop Parcel and delete the `data/` folder.
 
 ## A note on privacy
 
-Parcel is built for the Wi-Fi in your home or a hotspot you trust. It has no login: **anyone on the same network who knows the address can open Parcel, download files, upload files, and remove files** while it is running. Don't run it on public or shared Wi-Fi, and stop it (`Ctrl+C`) when you're done. Traffic is plain HTTP on your local network; files never leave that network.
+Parcel is built for the Wi-Fi in your home or a hotspot you trust. New devices must verify with the one-time 6-digit code printed in the server terminal, and you can review or revoke approved devices from the device manager (press `D` in the terminal while Parcel is running). Anyone using the laptop that runs Parcel or an approved device can open, download, upload and remove files while the server is running. Don't run it on public or shared Wi-Fi, and stop it (`Ctrl+C`) when you're done. Traffic is plain HTTP on your local network; files never leave that network.
 
 ## Scripts
 
 | Command | What it does |
 | --- | --- |
+| `start.bat` (Windows) | Double-click to start Parcel from its own folder. Installs dependencies on the first run. |
+| `sh start.sh` (macOS / Linux) | Same launcher for macOS and Linux; works from any folder. |
 | `npm start` | Start Parcel on port 3000 (or the next free port). |
 | `npm run dev` | Start with `node --watch`, restarting when `server.js` changes. |
 | `npm test` | Run the server test suite with Node's built-in test runner. |
@@ -86,7 +112,9 @@ Parcel is built for the Wi-Fi in your home or a hotspot you trust. It has no log
 
 ```
 parcel/
-├─ server.js              Express + WebSocket server, LAN detection, QR, CLI banner
+├─ start.bat               Windows launcher (double-click; runs from its own folder)
+├─ start.sh                macOS / Linux launcher
+├─ server.js               Express + WebSocket server, LAN detection, QR, CLI banner
 ├─ public/
 │  ├─ index.html          Single-page app shell
 │  ├─ js/app.js           Client state, uploads, previews, dialogs, real-time sync

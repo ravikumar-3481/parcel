@@ -8,6 +8,7 @@ import {
   fullDate,
   h,
   icon,
+  isDeviceNameUnique,
   kindLabel,
   loadDevice,
   loadStoredDevice,
@@ -69,6 +70,8 @@ const els = {
   previewFoot: $('previewFoot'),
   authScreen: $('authScreen'),
   authForm: $('authForm'),
+  authDeviceNameInput: $('authDeviceNameInput'),
+  authDeviceNameError: $('authDeviceNameError'),
   authPinInput: $('authPinInput'),
   authSubmitBtn: $('authSubmitBtn'),
   authError: $('authError'),
@@ -153,6 +156,16 @@ function applyDeviceToUI() {
 
 // Authentication functions
 
+function showAuthDeviceNameError(message) {
+  if (!els.authDeviceNameError) return;
+  els.authDeviceNameError.textContent = message || '';
+  els.authDeviceNameError.hidden = !message;
+  if (els.authDeviceNameInput) {
+    if (message) els.authDeviceNameInput.setAttribute('aria-invalid', 'true');
+    else els.authDeviceNameInput.removeAttribute('aria-invalid');
+  }
+}
+
 function showAuthError(message) {
   if (!els.authError) return;
   els.authError.textContent = message || '';
@@ -163,26 +176,41 @@ function showAuthError(message) {
   }
 }
 
-function showAuthScreen() {
+function showAuthScreen({ nameConflict = false } = {}) {
   if (!els.authScreen) return;
   els.authScreen.hidden = false;
   showAuthError('');
   if (els.authSubmitBtn) {
     els.authSubmitBtn.textContent = state.revoked ? 'Request new code' : 'Verify device';
   }
+  if (els.authDeviceNameInput) {
+    els.authDeviceNameInput.disabled = state.revoked;
+    els.authDeviceNameInput.value = state.device.name || '';
+  }
+  if (nameConflict && !state.revoked) {
+    showAuthDeviceNameError('That device name is already in use. Choose a unique name.');
+  } else {
+    showAuthDeviceNameError('');
+  }
   if (els.authPinInput) {
     els.authPinInput.disabled = state.revoked;
     els.authPinInput.value = '';
     els.authPinInput.removeAttribute('data-pin');
-    if (!state.revoked) {
-      window.setTimeout(() => {
-        try {
-          els.authPinInput.focus();
-        } catch {
-          // Ignore focus errors.
+  }
+  if (!state.revoked) {
+    window.setTimeout(() => {
+      try {
+        const needsName = nameConflict || !els.authDeviceNameInput?.value.trim();
+        if (needsName && els.authDeviceNameInput) {
+          els.authDeviceNameInput.focus();
+          els.authDeviceNameInput.select();
+        } else {
+          els.authPinInput?.focus();
         }
-      }, 30);
-    }
+      } catch {
+        // Ignore focus errors.
+      }
+    }, 30);
   }
   syncModalLock();
 }
@@ -190,7 +218,9 @@ function showAuthScreen() {
 function hideAuthScreen() {
   if (!els.authScreen) return;
   els.authScreen.hidden = true;
+  showAuthDeviceNameError('');
   showAuthError('');
+  if (els.authDeviceNameInput) els.authDeviceNameInput.disabled = false;
   if (els.authPinInput) els.authPinInput.disabled = false;
   if (els.authSubmitBtn) els.authSubmitBtn.textContent = 'Verify device';
   syncModalLock();
@@ -205,14 +235,30 @@ function handleSendAuth(event) {
     connectSocket();
     return;
   }
+  const deviceName = (els.authDeviceNameInput ? els.authDeviceNameInput.value : '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 40);
+  if (!deviceName) {
+    showAuthDeviceNameError('Enter a device name.');
+    els.authDeviceNameInput?.focus();
+    return;
+  }
+  if (!isDeviceNameUnique(deviceName, state.devices, state.device.id)) {
+    showAuthDeviceNameError('That device name is already in use. Choose a unique name.');
+    els.authDeviceNameInput?.focus();
+    els.authDeviceNameInput?.select();
+    return;
+  }
   const pin = (els.authPinInput ? els.authPinInput.value : '').trim();
   if (!/^\d{6}$/.test(pin)) {
     showAuthError('Enter the 6-digit code shown in the server terminal.');
     els.authPinInput?.focus();
     return;
   }
+  showAuthDeviceNameError('');
   showAuthError('');
-  const sent = sendSocket({ type: 'auth:verify', pin });
+  const sent = sendSocket({ type: 'auth:verify', pin, deviceName });
   if (!sent) {
     showAuthError('Not connected to the server yet. Wait a moment and try again.');
   }
@@ -275,12 +321,16 @@ function handleRevoked(reason = 'Access was revoked from the host terminal.') {
   toast(reason, { iconName: 'warning-circle', type: 'error', timeout: 5000 });
 }
 
-async function handleAuthSuccess(token) {
+async function handleAuthSuccess(token, device) {
   const wasAuthenticated = state.isAuthenticated;
   state.isAuthenticated = true;
   if (typeof token === 'string' && token) {
     state.accessToken = token;
     saveAccessToken(token);
+  }
+  if (device && typeof device.name === 'string' && device.name.trim()) {
+    state.device = saveDeviceInfo({ name: device.name }, state.device);
+    applyDeviceToUI();
   }
   const activeToken = state.accessToken;
   const sessionOk = await syncHttpSession(activeToken);
@@ -298,7 +348,23 @@ async function handleAuthSuccess(token) {
 }
 
 function handleAuthFailed(message) {
-  const reason = message?.reason || 'Invalid PIN. Please try again.';
+  const isNameError = message?.field === 'deviceName';
+  const reason =
+    message?.reason ||
+    (isNameError
+      ? 'That device name is already in use. Choose a unique name.'
+      : 'Invalid PIN. Please try again.');
+  if (isNameError) {
+    showAuthError('');
+    showAuthDeviceNameError(reason);
+    toast(reason, { iconName: 'warning-circle', type: 'error' });
+    if (els.authDeviceNameInput) {
+      els.authDeviceNameInput.focus();
+      els.authDeviceNameInput.select();
+    }
+    return;
+  }
+  showAuthDeviceNameError('');
   showAuthError(reason);
   toast(reason, { iconName: 'warning-circle', type: 'error' });
   if (els.authPinInput) {
@@ -520,14 +586,50 @@ function handleRenameSubmit(event) {
     return;
   }
   const previous = state.device.name;
+  if (name === previous) {
+    els.renameDialog.close();
+    return;
+  }
+  if (!isDeviceNameUnique(name, state.devices, state.device.id)) {
+    els.renameError.textContent = 'That device name is already in use. Choose a unique name.';
+    els.renameError.hidden = false;
+    els.renameInput.setAttribute('aria-invalid', 'true');
+    els.renameInput.focus();
+    els.renameInput.select();
+    return;
+  }
+  if (sendSocket({ type: 'rename', device: { name } })) {
+    return;
+  }
   state.device = saveDeviceInfo({ name }, state.device);
   applyDeviceToUI();
   renderDevices();
-  if (name !== previous) {
-    sendSocket({ type: 'rename', device: { name } });
-    toast(`This device is now “${truncate(name, 28)}”`, { iconName: 'pencil-simple' });
-  }
+  toast(`This device is now “${truncate(name, 28)}”`, { iconName: 'pencil-simple' });
   els.renameDialog.close();
+}
+
+function handleRenameSuccess(device) {
+  if (!device || typeof device.name !== 'string' || !device.name.trim()) return;
+  const previous = state.device.name;
+  state.device = saveDeviceInfo({ name: device.name }, state.device);
+  applyDeviceToUI();
+  renderDevices();
+  if (els.renameDialog.open) els.renameDialog.close();
+  if (device.name !== previous) {
+    toast(`This device is now “${truncate(device.name, 28)}”`, { iconName: 'pencil-simple' });
+  }
+}
+
+function handleRenameFailed(message) {
+  const reason = message?.reason || 'That device name is already in use. Choose a unique name.';
+  if (els.renameDialog.open) {
+    els.renameError.textContent = reason;
+    els.renameError.hidden = false;
+    els.renameInput.setAttribute('aria-invalid', 'true');
+    els.renameInput.focus();
+    els.renameInput.select();
+  }
+  toast(reason, { iconName: 'warning-circle', type: 'error' });
 }
 
 /* -------------------------------------------------------------------------- */
@@ -669,13 +771,17 @@ function connectSocket() {
       state.httpSessionReady = false;
       saveAccessToken(null);
       clearHttpSession();
-      showAuthScreen();
+      showAuthScreen({ nameConflict: Boolean(message.nameConflict) });
     } else if (message.type === 'auth:success') {
-      handleAuthSuccess(message.token);
+      handleAuthSuccess(message.token, message.device);
     } else if (message.type === 'auth:failed') {
       handleAuthFailed(message);
     } else if (message.type === 'auth:revoked') {
       handleRevoked(message.reason);
+    } else if (message.type === 'rename:success') {
+      handleRenameSuccess(message.device);
+    } else if (message.type === 'rename:failed') {
+      handleRenameFailed(message);
     }
   });
 
@@ -777,6 +883,9 @@ function bindEvents() {
   els.copyUrlBtn.addEventListener('click', handleCopyUrl);
   if (els.authForm) els.authForm.addEventListener('submit', handleSendAuth);
   else if (els.authSubmitBtn) els.authSubmitBtn.addEventListener('click', handleSendAuth);
+  if (els.authDeviceNameInput) {
+    els.authDeviceNameInput.addEventListener('input', () => showAuthDeviceNameError(''));
+  }
   if (els.authPinInput) {
     els.authPinInput.addEventListener('input', () => showAuthError(''));
   }

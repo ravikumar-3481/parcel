@@ -125,6 +125,21 @@ function downloadContentTypeFor(type) {
   return type;
 }
 
+export function normalizeDeviceNameKey(name) {
+  return cleanText(name, 40).toLowerCase();
+}
+
+export function isDeviceNameUnique(name, existingDevices = [], excludeDeviceId = null) {
+  const key = normalizeDeviceNameKey(name);
+  if (!key) return false;
+  for (const device of existingDevices) {
+    if (!device || typeof device !== 'object') continue;
+    if (excludeDeviceId && device.id === excludeDeviceId) continue;
+    if (normalizeDeviceNameKey(device.name) === key) return false;
+  }
+  return true;
+}
+
 function normalizeDevice(input) {
   const raw = input && typeof input === 'object' ? input : {};
   const kind = DEVICE_KINDS.has(raw.kind) ? raw.kind : 'desktop';
@@ -567,10 +582,18 @@ export async function createParcelServer(options = {}) {
           return;
         }
 
+        const rawDeviceId =
+          typeof req.body?.deviceId === 'string' && DEVICE_ID_RE.test(req.body.deviceId)
+            ? req.body.deviceId
+            : null;
+        const registered =
+          req.deviceId && (!rawDeviceId || rawDeviceId === req.deviceId)
+            ? deviceRegistry.get(req.deviceId)
+            : null;
         const device = normalizeDevice({
-          id: req.body?.deviceId,
-          name: req.body?.deviceName,
-          kind: req.body?.deviceKind,
+          id: rawDeviceId || req.deviceId,
+          name: registered?.name || req.body?.deviceName,
+          kind: req.body?.deviceKind || registered?.kind,
         });
         const id = crypto.randomUUID();
         const finalPath = path.join(filesDir, id);
@@ -920,12 +943,65 @@ export async function createParcelServer(options = {}) {
     broadcast('presence', { devices: presenceList() });
   }
 
-  function authenticateDevice(ws, pin) {
+  function checkDeviceNameUnique(name, excludeDeviceId = null) {
+    return isDeviceNameUnique(name, listDevices(), excludeDeviceId);
+  }
+
+  function findDeviceByName(name) {
+    const key = normalizeDeviceNameKey(name);
+    if (!key) return null;
+    return listDevices().find((entry) => normalizeDeviceNameKey(entry.name) === key) || null;
+  }
+
+  function makeUniqueDeviceName(desired, excludeDeviceId = null) {
+    const baseName = cleanText(desired, 40) || 'Device';
+    if (checkDeviceNameUnique(baseName, excludeDeviceId)) return baseName;
+    for (let n = 2; n < 10000; n += 1) {
+      const suffix = ` (${n})`;
+      const base = baseName.slice(0, Math.max(1, 40 - suffix.length)).trimEnd();
+      const candidate = `${base}${suffix}`;
+      if (checkDeviceNameUnique(candidate, excludeDeviceId)) return candidate;
+    }
+    return `${baseName.slice(0, 26).trimEnd()} (${Date.now().toString().slice(-6)})`;
+  }
+
+  function updateDeviceName(deviceId, name) {
+    for (const [socket, entry] of connections.entries()) {
+      if (entry.id === deviceId) {
+        connections.set(socket, { ...entry, name });
+      }
+    }
+  }
+
+  function authenticateDevice(ws, pin, suppliedDeviceName) {
     const conn = connections.get(ws);
     if (!conn) return { ok: false, close: false, reason: 'Device not registered.' };
     if (conn.authenticated && conn.token) {
-      send(ws, 'auth:success', { token: conn.token });
+      send(ws, 'auth:success', {
+        token: conn.token,
+        device: { id: conn.id, name: conn.name, kind: conn.kind },
+      });
       return { ok: true };
+    }
+    const hasSuppliedName = suppliedDeviceName !== undefined && suppliedDeviceName !== null;
+    const candidateName = hasSuppliedName ? cleanText(suppliedDeviceName, 40) : conn.name;
+    if (!candidateName) {
+      return {
+        ok: false,
+        close: false,
+        field: 'deviceName',
+        code: 'DEVICE_NAME_REQUIRED',
+        reason: 'Enter a device name.',
+      };
+    }
+    if (!checkDeviceNameUnique(candidateName, conn.id)) {
+      return {
+        ok: false,
+        close: false,
+        field: 'deviceName',
+        code: 'DEVICE_NAME_TAKEN',
+        reason: 'That device name is already in use. Choose a unique name.',
+      };
     }
     if (!pinsMatch(pin, conn.pin)) {
       conn.authAttempts += 1;
@@ -934,6 +1010,7 @@ export async function createParcelServer(options = {}) {
         return {
           ok: false,
           close: true,
+          field: 'pin',
           attemptsLeft: 0,
           reason: 'Too many invalid attempts. Reconnecting for a new code.',
         };
@@ -941,6 +1018,7 @@ export async function createParcelServer(options = {}) {
       return {
         ok: false,
         close: false,
+        field: 'pin',
         attemptsLeft,
         reason: `Invalid PIN. ${attemptsLeft} ${attemptsLeft === 1 ? 'try' : 'tries'} left.`,
       };
@@ -950,10 +1028,19 @@ export async function createParcelServer(options = {}) {
     const token = generateToken();
     tokenToDevice.set(token, conn.id);
     deviceTokenMap.set(conn.id, token);
+    conn.name = candidateName;
     conn.authenticated = true;
     conn.authAttempts = 0;
     conn.token = token;
-    send(ws, 'auth:success', { token });
+    updateDeviceName(conn.id, candidateName);
+    rememberDevice({ id: conn.id, name: candidateName, kind: conn.kind }, conn.joinedAt);
+    if (!quiet) {
+      log(`  Device verified — ${candidateName} (${conn.kind})`);
+    }
+    send(ws, 'auth:success', {
+      token,
+      device: { id: conn.id, name: candidateName, kind: conn.kind },
+    });
     return { ok: true };
   }
 
@@ -976,16 +1063,31 @@ export async function createParcelServer(options = {}) {
       if (message.type === 'rename') {
         const previous = connections.get(ws);
         if (!previous) return;
-        const device = normalizeDevice({
+        const requestedName = cleanText(message.device?.name, 40);
+        if (!requestedName) {
+          send(ws, 'rename:failed', {
+            code: 'DEVICE_NAME_REQUIRED',
+            reason: 'Give this device a name first.',
+            currentName: previous.name,
+          });
+          return;
+        }
+        if (!checkDeviceNameUnique(requestedName, previous.id)) {
+          send(ws, 'rename:failed', {
+            code: 'DEVICE_NAME_TAKEN',
+            reason: 'That device name is already in use. Choose a unique name.',
+            currentName: previous.name,
+          });
+          return;
+        }
+        const device = {
           id: previous.id,
-          name: message.device?.name,
+          name: requestedName,
           kind: previous.kind,
-        });
-        connections.set(ws, {
-          ...previous,
-          ...device,
-        });
+        };
+        updateDeviceName(previous.id, requestedName);
         rememberDevice(device, previous.joinedAt);
+        send(ws, 'rename:success', { device });
         broadcastPresence();
       } else if (message.type === 'hello') {
         const previous = connections.get(ws);
@@ -999,57 +1101,77 @@ export async function createParcelServer(options = {}) {
           Boolean(suppliedToken) && tokenToDevice.get(suppliedToken) === device.id;
 
         if (previous?.authenticated && previous.token) {
-          connections.set(ws, {
-            ...previous,
-            ...device,
-          });
-          rememberDevice(device, previous.joinedAt);
-          send(ws, 'auth:success', { token: previous.token });
+          const requestedName = cleanText(message.device?.name, 40);
+          const nextName =
+            requestedName && checkDeviceNameUnique(requestedName, previous.id)
+              ? requestedName
+              : previous.name;
+          const updatedDevice = {
+            id: previous.id,
+            name: nextName,
+            kind: previous.kind,
+          };
+          updateDeviceName(previous.id, nextName);
+          rememberDevice(updatedDevice, previous.joinedAt);
+          send(ws, 'auth:success', { token: previous.token, device: updatedDevice });
           broadcastPresence();
         } else if (tokenValid) {
           const joinedAt = previous?.joinedAt || new Date().toISOString();
+          const registeredName = deviceRegistry.get(device.id)?.name;
+          const resolvedName = registeredName
+            ? registeredName
+            : makeUniqueDeviceName(device.name, device.id);
+          const resolvedDevice = { ...device, name: resolvedName };
           connections.set(ws, {
-            ...device,
+            ...resolvedDevice,
             joinedAt,
             pin: previous?.pin || generatePin(),
             authenticated: true,
             authAttempts: 0,
             token: suppliedToken,
           });
-          rememberDevice(device, joinedAt);
-          send(ws, 'auth:success', { token: suppliedToken });
+          rememberDevice(resolvedDevice, joinedAt);
+          send(ws, 'auth:success', { token: suppliedToken, device: resolvedDevice });
           broadcastPresence();
         } else {
+          const nameConflict = !checkDeviceNameUnique(device.name, device.id);
+          const resolvedName = nameConflict
+            ? makeUniqueDeviceName(device.name, device.id)
+            : device.name;
+          const resolvedDevice = { ...device, name: resolvedName };
           const pin = previous && !previous.authenticated ? previous.pin : generatePin();
           if (!previous || previous.authenticated) {
             if (!quiet) {
-              log(`  Device PIN — ${device.name || 'Unknown'} (${device.kind}): ${pin}`);
+              log(`  Device PIN — ${resolvedDevice.name || 'Unknown'} (${resolvedDevice.kind}): ${pin}`);
             }
           }
           const joinedAt = previous?.joinedAt || new Date().toISOString();
           connections.set(ws, {
-            ...device,
+            ...resolvedDevice,
             joinedAt,
             pin,
             authenticated: false,
             authAttempts: previous?.authAttempts || 0,
             token: null,
           });
-          rememberDevice(device, joinedAt);
-          send(ws, 'auth:request', {});
+          rememberDevice(resolvedDevice, joinedAt);
+          send(ws, 'auth:request', nameConflict ? { nameConflict: true, currentName: device.name } : {});
           broadcastPresence();
         }
       } else if (message.type === 'ping') {
         send(ws, 'pong', {});
       } else if (message.type === 'auth:verify') {
-        const result = authenticateDevice(ws, message.pin);
+        const result = authenticateDevice(ws, message.pin, message.deviceName);
         if (result.ok) {
           broadcastPresence();
         } else {
-          send(ws, 'auth:failed', {
+          const failurePayload = {
             reason: result.reason,
             attemptsLeft: result.attemptsLeft,
-          });
+          };
+          if (result.field) failurePayload.field = result.field;
+          if (result.code) failurePayload.code = result.code;
+          send(ws, 'auth:failed', failurePayload);
           if (result.close) ws.close();
         }
       }
@@ -1143,6 +1265,8 @@ export async function createParcelServer(options = {}) {
     close,
     listDevices,
     revokeDevice,
+    isDeviceNameUnique: checkDeviceNameUnique,
+    findDeviceByName,
     address: () => server.address(),
     getPort: currentPort,
     resolveJoinUrl: () => resolveJoinUrl(currentPort()),
