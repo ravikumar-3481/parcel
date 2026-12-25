@@ -75,9 +75,48 @@ const els = {
   authPinInput: $('authPinInput'),
   authSubmitBtn: $('authSubmitBtn'),
   authError: $('authError'),
+  targetSelect: $('targetSelect'),
+  notesCount: $('notesCount'),
+  notesForm: $('notesForm'),
+  noteInput: $('noteInput'),
+  noteSendBtn: $('noteSendBtn'),
+  notesList: $('notesList'),
+  clearNotesBtn: $('clearNotesBtn'),
+  sortSelect: $('sortSelect'),
+  shelfToolbar: $('shelfToolbar'),
+  selectToggleBtn: $('selectToggleBtn'),
+  selectToggleLabel: $('selectToggleLabel'),
+  selectAllBtn: $('selectAllBtn'),
+  selectionSummary: $('selectionSummary'),
+  downloadZipBtn: $('downloadZipBtn'),
+  downloadZipLabel: $('downloadZipLabel'),
+  bulkDeleteBtn: $('bulkDeleteBtn'),
+  bulkDeleteLabel: $('bulkDeleteLabel'),
+  clearShelfBtn: $('clearShelfBtn'),
+  joinInviteBtn: $('joinInviteBtn'),
+  previewCounter: $('previewCounter'),
+  previewPrev: $('previewPrev'),
+  previewNext: $('previewNext'),
 };
 
 const ACCESS_TOKEN_KEY = 'parcel.accessToken';
+
+function extractInitialJoinToken() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get('join');
+    if (token) {
+      params.delete('join');
+      const query = params.toString();
+      const nextUrl = `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, document.title, nextUrl);
+      return token.trim() || null;
+    }
+  } catch {
+    // Ignore history API issues.
+  }
+  return null;
+}
 
 function loadAccessToken() {
   try {
@@ -102,8 +141,14 @@ const state = {
   filesLoaded: false,
   filesLoading: false,
   filesError: null,
+  notes: [],
+  notesLoaded: false,
   query: '',
   filter: 'all',
+  sort: 'newest',
+  selectMode: false,
+  selectedIds: new Set(),
+  targetDeviceId: '',
   uploads: [],
   uploadSeq: 0,
   devices: [],
@@ -116,7 +161,11 @@ const state = {
   infoLoading: false,
   infoLoaded: false,
   joinUrl: null,
+  joinToken: extractInitialJoinToken(),
   maxFileSize: null,
+  chunkSize: 4 * 1024 * 1024,
+  deleteGraceMs: 5000,
+  fileTtlHours: 0,
   storage: null,
   removingIds: new Set(),
   pendingDeleteId: null,
@@ -342,7 +391,10 @@ async function handleAuthSuccess(token, device) {
   if (!wasAuthenticated) {
     toast('Device verified', { iconName: 'check' });
   }
+  state.joinToken = null;
+  if (els.joinInviteBtn) els.joinInviteBtn.hidden = !state.joinUrl;
   renderDevices();
+  loadNotes({ silent: true });
   if (state.filesLoaded) loadFiles({ silent: true });
   else if (!state.filesLoading) loadFiles();
 }
@@ -396,12 +448,24 @@ function openDialog(dialog) {
   syncModalLock();
 }
 
-function toast(message, { iconName = 'check', type = 'info', timeout = 3600 } = {}) {
+function toast(message, { iconName = 'check', type = 'info', timeout = 3600, actionLabel = null, onAction = null } = {}) {
+  const actionBtn =
+    actionLabel && typeof onAction === 'function'
+      ? h(
+          'button',
+          {
+            type: 'button',
+            class: 'toast-action',
+            text: actionLabel,
+          }
+        )
+      : null;
   const el = h(
     'div',
     { class: 'toast', dataset: { type }, role: type === 'error' ? 'alert' : 'status', title: 'Dismiss' },
     h('span', { class: 'toast-icon' }, icon(iconName)),
-    h('span', { class: 'toast-text', text: message })
+    h('span', { class: 'toast-text', text: message }),
+    actionBtn
   );
   els.toastStack.append(el);
   while (els.toastStack.children.length > 3) els.toastStack.firstElementChild.remove();
@@ -412,6 +476,13 @@ function toast(message, { iconName = 'check', type = 'info', timeout = 3600 } = 
     el.classList.add('is-leaving');
     window.setTimeout(() => el.remove(), 260);
   };
+  if (actionBtn) {
+    actionBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      dismiss();
+      onAction();
+    });
+  }
   timer = window.setTimeout(dismiss, timeout);
   el.addEventListener('click', dismiss);
 }
@@ -447,9 +518,13 @@ async function loadInfo({ silent = false } = {}) {
     state.info = info;
     state.joinUrl = info.joinUrl || null;
     state.maxFileSize = Number.isFinite(info.maxFileSize) ? info.maxFileSize : null;
+    if (Number.isFinite(info.chunkSize) && info.chunkSize > 0) state.chunkSize = info.chunkSize;
+    if (Number.isFinite(info.deleteGraceMs)) state.deleteGraceMs = info.deleteGraceMs;
+    if (Number.isFinite(info.fileTtlHours)) state.fileTtlHours = info.fileTtlHours;
     state.storage = info.storage || null;
     state.infoLoaded = true;
     if (state.maxFileSize) els.maxFileSizeLabel.textContent = formatBytes(state.maxFileSize);
+    if (els.joinInviteBtn) els.joinInviteBtn.hidden = !(state.isAuthenticated && state.joinUrl);
     renderJoinCard(false);
     renderStorage();
   } catch {
@@ -653,6 +728,20 @@ function renderDevices() {
   els.roomCount.textContent = String(items.length);
   els.roomCount.setAttribute('aria-label', `${items.length} ${items.length === 1 ? 'device' : 'devices'} in this room`);
 
+  // Keep target device selector synced with online peers.
+  if (els.targetSelect) {
+    const others = items.filter((device) => device.id !== selfId && !device.pending);
+    if (state.targetDeviceId && !others.some((d) => d.id === state.targetDeviceId)) {
+      state.targetDeviceId = '';
+    }
+    const opts = [
+      h('option', { value: '', text: 'Everyone' }),
+      ...others.map((d) => h('option', { value: d.id, text: `For ${d.name}` })),
+    ];
+    els.targetSelect.replaceChildren(...opts);
+    els.targetSelect.value = state.targetDeviceId;
+  }
+
   els.deviceList.replaceChildren(
     ...items.map((device) => {
       const isSelf = device.id === selfId;
@@ -736,6 +825,7 @@ function connectSocket() {
 
     const hello = { type: 'hello', device: { ...state.device } };
     if (state.accessToken) hello.token = state.accessToken;
+    else if (state.joinToken) hello.joinToken = state.joinToken;
     sendSocket(hello);
 
     setNetState('live');
@@ -761,9 +851,13 @@ function connectSocket() {
     if (message.type === 'presence') {
       handlePresence(Array.isArray(message.devices) ? message.devices : []);
     } else if (message.type === 'file:added') {
-      handleFileAdded(message.file);
+      handleFileAdded(message.file, { restored: Boolean(message.restored) });
     } else if (message.type === 'file:removed') {
-      handleFileRemoved(message.id);
+      handleFileRemoved(message.id, { undoable: Boolean(message.undoable) });
+    } else if (message.type === 'note:added') {
+      handleNoteAdded(message.note);
+    } else if (message.type === 'note:removed') {
+      handleNoteRemoved(message.id);
     } else if (message.type === 'auth:request') {
       // Server rejected any saved token or requires a fresh PIN verification.
       state.isAuthenticated = false;
@@ -772,6 +866,9 @@ function connectSocket() {
       saveAccessToken(null);
       clearHttpSession();
       showAuthScreen({ nameConflict: Boolean(message.nameConflict) });
+      if (message.joinExpired) {
+        showAuthError('That QR join link expired or was already used. Enter the 6-digit code instead.');
+      }
     } else if (message.type === 'auth:success') {
       handleAuthSuccess(message.token, message.device);
     } else if (message.type === 'auth:failed') {
@@ -827,12 +924,141 @@ function bindEvents() {
   // Dropzone opens the native file picker (click + keyboard).
   els.dropzone.addEventListener('click', (event) => {
     if (event.target === els.fileInput) return;
+    if (event.target.closest('.dropzone-target')) return;
     els.fileInput.click();
   });
   els.dropzone.addEventListener('keydown', (event) => {
+    if (event.target.closest('.dropzone-target')) return;
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
       els.fileInput.click();
+    }
+  });
+  if (els.targetSelect) {
+    els.targetSelect.addEventListener('change', () => {
+      state.targetDeviceId = els.targetSelect.value || '';
+    });
+  }
+  if (els.notesForm) {
+    els.notesForm.addEventListener('submit', handleNoteSubmit);
+  }
+  if (els.noteInput) {
+    els.noteInput.addEventListener('keydown', (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        event.preventDefault();
+        handleNoteSubmit(event);
+      }
+    });
+  }
+  if (els.notesList) {
+    els.notesList.addEventListener('click', handleNotesListClick);
+  }
+  if (els.clearNotesBtn) {
+    els.clearNotesBtn.addEventListener('click', handleClearNotes);
+  }
+  if (els.sortSelect) {
+    els.sortSelect.addEventListener('change', () => {
+      state.sort = els.sortSelect.value || 'newest';
+      renderFiles({ animate: true });
+    });
+  }
+  if (els.selectToggleBtn) {
+    els.selectToggleBtn.addEventListener('click', () => {
+      state.selectMode = !state.selectMode;
+      if (!state.selectMode) state.selectedIds.clear();
+      renderFiles();
+    });
+  }
+  if (els.selectAllBtn) {
+    els.selectAllBtn.addEventListener('click', () => {
+      const visible = getVisibleFiles();
+      const allSelected = visible.length > 0 && visible.every((f) => state.selectedIds.has(f.id));
+      if (allSelected) {
+        for (const f of visible) state.selectedIds.delete(f.id);
+      } else {
+        for (const f of visible) state.selectedIds.add(f.id);
+      }
+      renderFiles();
+    });
+  }
+  if (els.bulkDeleteBtn) {
+    els.bulkDeleteBtn.addEventListener('click', handleBulkDelete);
+  }
+  if (els.clearShelfBtn) {
+    els.clearShelfBtn.addEventListener('click', handleClearShelf);
+  }
+  if (els.joinInviteBtn) {
+    els.joinInviteBtn.addEventListener('click', handleGenerateJoinInvite);
+  }
+  if (els.previewPrev) {
+    els.previewPrev.addEventListener('click', () => navigatePreview(-1));
+  }
+  if (els.previewNext) {
+    els.previewNext.addEventListener('click', () => navigatePreview(1));
+  }
+  if (els.previewBody) {
+    let touchStartX = null;
+    els.previewBody.addEventListener(
+      'touchstart',
+      (event) => {
+        touchStartX = event.touches.length === 1 ? event.touches[0].clientX : null;
+      },
+      { passive: true }
+    );
+    els.previewBody.addEventListener(
+      'touchend',
+      (event) => {
+        if (touchStartX === null || event.changedTouches.length !== 1) return;
+        const dx = event.changedTouches[0].clientX - touchStartX;
+        touchStartX = null;
+        if (Math.abs(dx) > 55) navigatePreview(dx < 0 ? 1 : -1);
+      },
+      { passive: true }
+    );
+  }
+  // Clipboard paste: images/files upload immediately; text fills the note box.
+  document.addEventListener('paste', (event) => {
+    if (!state.isAuthenticated) return;
+    if (document.querySelector('dialog[open]')) return;
+    const data = event.clipboardData;
+    if (!data) return;
+    const pastedFiles = [];
+    if (data.files && data.files.length > 0) {
+      for (const file of data.files) pastedFiles.push(file);
+    } else if (data.items) {
+      for (const item of data.items) {
+        if (item.kind === 'file') {
+          const file = item.getAsFile();
+          if (file) pastedFiles.push(file);
+        }
+      }
+    }
+    if (pastedFiles.length > 0) {
+      event.preventDefault();
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const normalized = pastedFiles.map((file, idx) => {
+        if (file.name && file.name !== 'image.png') return file;
+        const ext = (file.type?.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
+        return new File([file], `pasted-${stamp}${pastedFiles.length > 1 ? `-${idx + 1}` : ''}.${ext}`, {
+          type: file.type || 'image/png',
+        });
+      });
+      queueFiles(normalized);
+      toast(`Pasted ${normalized.length} ${normalized.length === 1 ? 'file' : 'files'}`, { iconName: 'clipboard' });
+      return;
+    }
+    const target = event.target;
+    const typing =
+      target instanceof HTMLElement &&
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+    if (!typing && els.noteInput) {
+      const text = data.getData('text/plain');
+      if (text && text.trim()) {
+        event.preventDefault();
+        els.noteInput.value = text.trim().slice(0, 16000);
+        els.noteInput.focus();
+        toast('Pasted into Notes — press Ctrl+Enter to send', { iconName: 'note' });
+      }
     }
   });
   els.fileInput.addEventListener('change', () => {
@@ -968,8 +1194,20 @@ function bindEvents() {
     sendSocket({ type: 'rename', device: { name: updated.name } });
   });
 
-  // Press "/" to jump to search.
+  // Press "/" to jump to search; ArrowLeft/ArrowRight navigate preview lightbox.
   document.addEventListener('keydown', (event) => {
+    if (els.previewDialog?.open) {
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        navigatePreview(-1);
+        return;
+      }
+      if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        navigatePreview(1);
+        return;
+      }
+    }
     if (event.key !== '/' || event.metaKey || event.ctrlKey || event.altKey) return;
     if (document.querySelector('dialog[open]')) return;
     const target = event.target;
@@ -1032,13 +1270,268 @@ async function loadFiles({ silent = false } = {}) {
 
 function getVisibleFiles() {
   const query = state.query.trim().toLowerCase();
-  return state.files
-    .filter((file) => {
-      if (state.filter !== 'all' && fileCategory(file) !== state.filter) return false;
-      if (query && !String(file.name || '').toLowerCase().includes(query)) return false;
-      return true;
+  const filtered = state.files.filter((file) => {
+    if (state.filter !== 'all' && fileCategory(file) !== state.filter) return false;
+    if (query && !String(file.name || '').toLowerCase().includes(query)) return false;
+    return true;
+  });
+  if (state.sort === 'largest') {
+    return filtered.sort((a, b) => (Number(b.size) || 0) - (Number(a.size) || 0));
+  }
+  if (state.sort === 'name') {
+    return filtered.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), undefined, { sensitivity: 'base' }));
+  }
+  return filtered.sort((a, b) => String(b.uploadedAt).localeCompare(String(a.uploadedAt)));
+}
+
+function getPreviewableFiles() {
+  return getVisibleFiles().filter((file) => Boolean(file.preview));
+}
+
+function updateShelfToolbar() {
+  if (!els.shelfToolbar) return;
+  const hasFiles = state.files.length > 0;
+  els.shelfToolbar.hidden = !hasFiles;
+  if (!hasFiles) {
+    state.selectMode = false;
+    state.selectedIds.clear();
+    return;
+  }
+  // Drop stale selections
+  const existingIds = new Set(state.files.map((f) => f.id));
+  for (const id of [...state.selectedIds]) {
+    if (!existingIds.has(id)) state.selectedIds.delete(id);
+  }
+  const selectedCount = state.selectedIds.size;
+  if (els.selectToggleLabel) {
+    els.selectToggleLabel.textContent = state.selectMode ? 'Cancel' : 'Select';
+  }
+  if (els.selectAllBtn) {
+    els.selectAllBtn.hidden = !state.selectMode;
+    const visible = getVisibleFiles();
+    const allSelected = visible.length > 0 && visible.every((f) => state.selectedIds.has(f.id));
+    els.selectAllBtn.textContent = allSelected ? 'Unselect all' : 'Select all';
+  }
+  if (els.selectionSummary) {
+    els.selectionSummary.hidden = !state.selectMode;
+    els.selectionSummary.textContent = `${selectedCount} selected`;
+  }
+  if (els.downloadZipBtn) {
+    els.downloadZipBtn.hidden = false;
+    if (selectedCount > 0) {
+      els.downloadZipBtn.href = `/api/files/archive?ids=${encodeURIComponent([...state.selectedIds].join(','))}`;
+      if (els.downloadZipLabel) els.downloadZipLabel.textContent = `Download ZIP (${selectedCount})`;
+    } else {
+      els.downloadZipBtn.href = '/api/files/archive';
+      if (els.downloadZipLabel) els.downloadZipLabel.textContent = 'Download all ZIP';
+    }
+  }
+  if (els.bulkDeleteBtn) {
+    els.bulkDeleteBtn.hidden = !(state.selectMode && selectedCount > 0);
+    if (els.bulkDeleteLabel) els.bulkDeleteLabel.textContent = `Delete (${selectedCount})`;
+  }
+  if (els.clearShelfBtn) {
+    els.clearShelfBtn.hidden = state.selectMode;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* One-time QR join link                                                      */
+/* -------------------------------------------------------------------------- */
+
+async function handleGenerateJoinInvite() {
+  if (!els.joinInviteBtn) return;
+  els.joinInviteBtn.disabled = true;
+  try {
+    const response = await fetch('/api/join-link', {
+      method: 'POST',
+      headers: authHeaders(),
+    });
+    if (response.status === 401) {
+      handleUnauthorized();
+      return;
+    }
+    if (!response.ok) throw new Error('Could not generate invite link.');
+    const data = await response.json();
+    if (data?.qrDataUrl && data?.url) {
+      els.qrBox.className = 'join-qr';
+      els.qrBox.replaceChildren(h('img', { src: data.qrDataUrl, alt: 'One-time Parcel join QR code' }));
+      els.joinUrl.textContent = data.url.replace(/^https?:\/\//i, '');
+      els.joinUrl.title = data.url;
+      lastQr = { url: data.url, dataUrl: data.qrDataUrl };
+      toast('One-time QR ready — valid for 15 minutes', { iconName: 'qr-code' });
+    }
+  } catch (error) {
+    toast(error.message || 'Could not generate QR link.', { iconName: 'warning-circle', type: 'error' });
+  } finally {
+    els.joinInviteBtn.disabled = false;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Notes & links                                                              */
+/* -------------------------------------------------------------------------- */
+
+async function loadNotes({ silent = false } = {}) {
+  try {
+    const response = await fetch('/api/notes', { cache: 'no-store', headers: authHeaders() });
+    if (response.status === 401) return;
+    if (!response.ok) return;
+    const data = await response.json();
+    state.notes = Array.isArray(data.notes) ? data.notes : [];
+    state.notesLoaded = true;
+    renderNotes();
+  } catch {
+    if (!silent) toast('Could not load notes.', { iconName: 'warning-circle', type: 'error' });
+  }
+}
+
+function renderNotes() {
+  if (!els.notesList) return;
+  if (els.notesCount) els.notesCount.textContent = String(state.notes.length);
+  if (els.clearNotesBtn) els.clearNotesBtn.hidden = state.notes.length === 0;
+  els.notesList.replaceChildren(
+    ...state.notes.map((note) => {
+      const senderName = note.sender?.name || 'Someone';
+      const urls = Array.isArray(note.urls) ? note.urls : [];
+      return h(
+        'div',
+        { class: 'note-item', dataset: { noteId: note.id } },
+        h('p', { class: 'note-text', text: note.text }),
+        h(
+          'div',
+          { class: 'note-meta' },
+          h(
+            'div',
+            { class: 'note-meta-left' },
+            icon(deviceIcon(note.sender?.kind)),
+            h('span', { text: senderName }),
+            h('span', { class: 'meta-sep', 'aria-hidden': 'true' }),
+            h('time', { datetime: note.createdAt, text: timeAgo(note.createdAt) }),
+            note.recipient
+              ? h('span', { class: 'recipient-badge', text: `For ${note.recipient.name}` })
+              : null
+          ),
+          h(
+            'div',
+            { class: 'note-actions' },
+            ...urls.slice(0, 2).map((url) =>
+              h(
+                'a',
+                {
+                  class: 'note-link',
+                  href: url,
+                  target: '_blank',
+                  rel: 'noopener noreferrer',
+                  title: url,
+                },
+                icon('arrow-square-out'),
+                'Open link'
+              )
+            ),
+            h(
+              'button',
+              { type: 'button', class: 'icon-btn', dataset: { noteAction: 'copy' }, title: 'Copy note', 'aria-label': 'Copy note' },
+              icon('copy')
+            ),
+            h(
+              'button',
+              { type: 'button', class: 'icon-btn danger', dataset: { noteAction: 'delete' }, title: 'Delete note', 'aria-label': 'Delete note' },
+              icon('trash')
+            )
+          )
+        )
+      );
     })
-    .sort((a, b) => String(b.uploadedAt).localeCompare(String(a.uploadedAt)));
+  );
+}
+
+async function handleNoteSubmit(event) {
+  if (event) event.preventDefault();
+  const text = (els.noteInput?.value || '').trim();
+  if (!text) return;
+  if (els.noteSendBtn) els.noteSendBtn.disabled = true;
+  try {
+    const response = await fetch('/api/notes', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        text,
+        targetDeviceId: state.targetDeviceId || undefined,
+      }),
+    });
+    if (response.status === 401) {
+      handleUnauthorized();
+      return;
+    }
+    const data = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(data?.error || 'Could not send note.');
+    if (els.noteInput) els.noteInput.value = '';
+    if (data?.note) handleNoteAdded(data.note, { fromSelf: true });
+    toast('Note sent', { iconName: 'check' });
+  } catch (error) {
+    toast(error.message || 'Could not send note.', { iconName: 'warning-circle', type: 'error' });
+  } finally {
+    if (els.noteSendBtn) els.noteSendBtn.disabled = false;
+  }
+}
+
+async function handleNotesListClick(event) {
+  const button = event.target.closest('[data-note-action]');
+  if (!button) return;
+  const item = button.closest('[data-note-id]');
+  if (!item) return;
+  const note = state.notes.find((n) => n.id === item.dataset.noteId);
+  if (!note) return;
+  const action = button.dataset.noteAction;
+  if (action === 'copy') {
+    const ok = await copyText(note.text);
+    toast(ok ? 'Copied note' : 'Could not copy note', { iconName: ok ? 'check' : 'warning-circle' });
+  } else if (action === 'delete') {
+    try {
+      await fetch(`/api/notes/${encodeURIComponent(note.id)}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      handleNoteRemoved(note.id);
+    } catch {
+      toast('Could not delete note.', { iconName: 'warning-circle', type: 'error' });
+    }
+  }
+}
+
+async function handleClearNotes() {
+  try {
+    const response = await fetch('/api/notes', {
+      method: 'DELETE',
+      headers: authHeaders(),
+    });
+    if (response.ok) {
+      state.notes = [];
+      renderNotes();
+      toast('Cleared notes', { iconName: 'broom' });
+    }
+  } catch {
+    toast('Could not clear notes.', { iconName: 'warning-circle', type: 'error' });
+  }
+}
+
+function handleNoteAdded(note, { fromSelf = false } = {}) {
+  if (!note || typeof note.id !== 'string') return;
+  if (state.notes.some((item) => item.id === note.id)) return;
+  state.notes.unshift(note);
+  renderNotes();
+  if (!fromSelf && note.sender?.id !== state.device.id) {
+    toast(`${note.sender?.name || 'Another device'} shared a note`, { iconName: 'note' });
+  }
+}
+
+function handleNoteRemoved(id) {
+  const idx = state.notes.findIndex((item) => item.id === id);
+  if (idx >= 0) {
+    state.notes.splice(idx, 1);
+    renderNotes();
+  }
 }
 
 function renderFilterCounts() {
@@ -1102,11 +1595,25 @@ function buildFileRow(file, index, { animate = false, fresh = false } = {}) {
       : { name: 'Someone', kind: 'desktop' };
   const uploaderName = uploader.name || 'Someone';
 
+  const isSelected = state.selectedIds.has(file.id);
   const rowAttrs = {
-    class: `file-row${animate ? ' is-entering' : ''}${fresh ? ' is-fresh' : ''}`,
+    class: `file-row${animate ? ' is-entering' : ''}${fresh ? ' is-fresh' : ''}${isSelected ? ' is-selected' : ''}`,
     dataset: { fileId: file.id },
   };
   if (animate) rowAttrs.style = `--i:${Math.min(index, 6)}`;
+
+  const checkboxEl = state.selectMode
+    ? h(
+        'label',
+        { class: 'file-check', title: `Select ${file.name}` },
+        h('input', {
+          type: 'checkbox',
+          checked: isSelected,
+          dataset: { action: 'toggle-select' },
+          'aria-label': `Select ${file.name}`,
+        })
+      )
+    : null;
 
   const fallbackIcon = icon(fileIcon(file), 'fallback-icon');
   let thumb;
@@ -1174,7 +1681,13 @@ function buildFileRow(file, index, { animate = false, fresh = false } = {}) {
       { class: 'meta-uploader', title: `Sent from ${uploaderName}` },
       icon(deviceIcon(uploader.kind)),
       h('span', { text: uploaderName })
-    )
+    ),
+    file.recipient
+      ? h('span', { class: 'recipient-badge', title: `Private drop for ${file.recipient.name}`, text: `For ${file.recipient.name}` })
+      : null,
+    file.expiresAt
+      ? h('span', { class: 'ttl-badge', title: `Expires ${fullDate(file.expiresAt)}`, text: 'Auto-expire' })
+      : null
   );
 
   const actions = h(
@@ -1195,7 +1708,7 @@ function buildFileRow(file, index, { animate = false, fresh = false } = {}) {
     actionButton('trash', `Remove ${file.name}`, 'Remove', 'delete', 'danger')
   );
 
-  return h('div', rowAttrs, thumb, h('div', { class: 'file-info' }, nameEl, meta), actions);
+  return h('div', rowAttrs, checkboxEl, thumb, h('div', { class: 'file-info' }, nameEl, meta), actions);
 }
 
 function buildSkeletons() {
@@ -1296,6 +1809,7 @@ function renderFiles({ animate = false, freshId = null } = {}) {
 
   els.fileArea.removeAttribute('aria-busy');
   renderFilterCounts();
+  updateShelfToolbar();
   const visible = getVisibleFiles();
   const total = state.files.length;
   if (total === 0) {
@@ -1338,6 +1852,11 @@ function handleFileAreaClick(event) {
   if (!file) return;
   if (action === 'preview') openPreview(file);
   else if (action === 'delete') openDeleteDialog(file);
+  else if (action === 'toggle-select') {
+    if (state.selectedIds.has(file.id)) state.selectedIds.delete(file.id);
+    else state.selectedIds.add(file.id);
+    renderFiles();
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1351,12 +1870,14 @@ function addOrUpdateFile(file, { fresh = false } = {}) {
   renderFiles({ freshId: fresh ? file.id : null });
 }
 
-function handleFileAdded(file) {
+function handleFileAdded(file, { restored = false } = {}) {
   if (!file || typeof file.id !== 'string') return;
   if (state.files.some((item) => item.id === file.id)) return;
   const fromSelf = file.uploader?.id === state.device.id;
   addOrUpdateFile(file, { fresh: !fromSelf });
-  if (!fromSelf) {
+  if (restored) {
+    toast(`${truncate(file.name, 34)} restored`, { iconName: 'arrow-counter-clockwise' });
+  } else if (!fromSelf) {
     const sender = file.uploader?.name || 'Another device';
     toast(`${sender} sent ${truncate(file.name, 34)}`, {
       iconName: deviceIcon(file.uploader?.kind),
@@ -1365,15 +1886,16 @@ function handleFileAdded(file) {
   }
 }
 
-function handleFileRemoved(id) {
+function handleFileRemoved(id, { undoable = false } = {}) {
   if (typeof id !== 'string') return;
   const index = state.files.findIndex((item) => item.id === id);
   const known = index >= 0 ? state.files[index] : null;
   if (index >= 0) {
     state.files.splice(index, 1);
+    state.selectedIds.delete(id);
     renderFiles();
   }
-  if (known && !state.removingIds.has(id)) {
+  if (known && !state.removingIds.has(id) && !undoable) {
     toast(`${truncate(known.name, 36)} was removed`, { iconName: 'trash' });
   }
   if (state.previewFileId === id) els.previewDialog.close();
@@ -1417,7 +1939,7 @@ async function handleConfirmDelete() {
   els.confirmError.hidden = true;
 
   try {
-    const response = await fetch(`/api/files/${encodeURIComponent(file.id)}`, {
+    const response = await fetch(`/api/files/${encodeURIComponent(file.id)}?grace=1`, {
       method: 'DELETE',
       headers: authHeaders(),
     });
@@ -1425,23 +1947,24 @@ async function handleConfirmDelete() {
       handleUnauthorized();
       throw new Error('Authentication required. Please verify this device.');
     }
+    const payload = await response.json().catch(() => null);
     if (!response.ok && response.status !== 404) {
-      let message = 'Couldn’t remove that file. Check the connection and try again.';
-      try {
-        const data = await response.json();
-        if (data?.error) message = data.error;
-      } catch {
-        // Keep the generic message.
-      }
-      throw new Error(message);
+      throw new Error(payload?.error || 'Couldn’t remove that file. Check the connection and try again.');
     }
     const index = state.files.findIndex((item) => item.id === file.id);
     if (index >= 0) {
       state.files.splice(index, 1);
+      state.selectedIds.delete(file.id);
       renderFiles();
     }
     if (els.confirmDialog.open) els.confirmDialog.close();
-    toast(`${truncate(file.name, 36)} removed`, { iconName: 'trash' });
+    const canUndo = Boolean(payload?.undoable);
+    toast(`${truncate(file.name, 34)} removed`, {
+      iconName: 'trash',
+      timeout: canUndo ? Math.max(payload.expiresInMs || 5000, 5000) : 3600,
+      actionLabel: canUndo ? 'Undo' : null,
+      onAction: canUndo ? () => restoreFiles([file.id]) : null,
+    });
   } catch (error) {
     els.confirmError.textContent = error.message || 'Couldn’t remove that file. Try again.';
     els.confirmError.hidden = false;
@@ -1451,6 +1974,99 @@ async function handleConfirmDelete() {
   } finally {
     state.deleteBusy = false;
     state.removingIds.delete(file.id);
+  }
+}
+
+async function restoreFiles(ids) {
+  let restored = 0;
+  for (const id of ids) {
+    try {
+      const response = await fetch(`/api/files/${encodeURIComponent(id)}/restore`, {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      if (response.ok) {
+        const data = await response.json().catch(() => null);
+        if (data?.file) {
+          addOrUpdateFile(data.file, { fresh: true });
+          restored += 1;
+        }
+      }
+    } catch {
+      // Ignore individual restore failure.
+    }
+  }
+  if (restored === 0) {
+    toast('Undo window expired.', { iconName: 'warning-circle', type: 'error' });
+  }
+}
+
+async function handleBulkDelete() {
+  const ids = [...state.selectedIds];
+  if (ids.length === 0) return;
+  ids.forEach((id) => state.removingIds.add(id));
+  try {
+    const response = await fetch('/api/files/bulk-delete', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ ids, grace: true }),
+    });
+    if (response.status === 401) {
+      handleUnauthorized();
+      return;
+    }
+    const payload = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(payload?.error || 'Could not remove selected files.');
+    const removedIds = (payload?.removed || []).map((r) => r.id);
+    state.files = state.files.filter((f) => !removedIds.includes(f.id));
+    state.selectedIds.clear();
+    state.selectMode = false;
+    renderFiles();
+    const canUndo = Boolean(payload?.undoable && removedIds.length > 0);
+    toast(`Removed ${removedIds.length} ${removedIds.length === 1 ? 'file' : 'files'}`, {
+      iconName: 'trash',
+      timeout: canUndo ? Math.max(payload.expiresInMs || 5000, 5000) : 3600,
+      actionLabel: canUndo ? 'Undo' : null,
+      onAction: canUndo ? () => restoreFiles(removedIds) : null,
+    });
+  } catch (error) {
+    toast(error.message || 'Could not remove selected files.', { iconName: 'warning-circle', type: 'error' });
+  } finally {
+    ids.forEach((id) => state.removingIds.delete(id));
+  }
+}
+
+async function handleClearShelf() {
+  if (state.files.length === 0) return;
+  const ids = state.files.map((f) => f.id);
+  ids.forEach((id) => state.removingIds.add(id));
+  try {
+    const response = await fetch('/api/files/clear', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ grace: true }),
+    });
+    if (response.status === 401) {
+      handleUnauthorized();
+      return;
+    }
+    const payload = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(payload?.error || 'Could not clear shelf.');
+    const removedIds = (payload?.removed || []).map((r) => r.id);
+    state.files = state.files.filter((f) => !removedIds.includes(f.id));
+    state.selectedIds.clear();
+    renderFiles();
+    const canUndo = Boolean(payload?.undoable && removedIds.length > 0);
+    toast(`Cleared ${removedIds.length} ${removedIds.length === 1 ? 'file' : 'files'}`, {
+      iconName: 'broom',
+      timeout: canUndo ? Math.max(payload.expiresInMs || 5000, 5000) : 3600,
+      actionLabel: canUndo ? 'Undo' : null,
+      onAction: canUndo ? () => restoreFiles(removedIds) : null,
+    });
+  } catch (error) {
+    toast(error.message || 'Could not clear shelf.', { iconName: 'warning-circle', type: 'error' });
+  } finally {
+    ids.forEach((id) => state.removingIds.delete(id));
   }
 }
 
@@ -1569,6 +2185,28 @@ function buildPreviewContent(file, token) {
   }
 }
 
+function updatePreviewNav(file) {
+  const list = getPreviewableFiles();
+  const idx = list.findIndex((item) => item.id === file.id);
+  const showNav = list.length > 1 && idx >= 0;
+  if (els.previewCounter) {
+    els.previewCounter.hidden = !showNav;
+    if (showNav) els.previewCounter.textContent = `${idx + 1} / ${list.length}`;
+  }
+  if (els.previewPrev) els.previewPrev.hidden = !showNav;
+  if (els.previewNext) els.previewNext.hidden = !showNav;
+}
+
+function navigatePreview(delta) {
+  if (!state.previewFileId || !els.previewDialog?.open) return;
+  const list = getPreviewableFiles();
+  if (list.length <= 1) return;
+  const idx = list.findIndex((item) => item.id === state.previewFileId);
+  if (idx < 0) return;
+  const next = list[(idx + delta + list.length) % list.length];
+  if (next) openPreview(next);
+}
+
 function openPreview(file) {
   if (!file.preview) return;
   textPreviewToken += 1;
@@ -1579,6 +2217,7 @@ function openPreview(file) {
   els.previewTitle.title = file.name;
   els.previewDownload.href = downloadUrl(file.id);
   els.previewDownload.setAttribute('download', file.name);
+  updatePreviewNav(file);
   setPreviewFoot(file, false);
   els.previewBody.replaceChildren();
   buildPreviewContent(file, token);
@@ -1606,6 +2245,112 @@ function cleanupPreview() {
 /* Uploads                                                                    */
 /* -------------------------------------------------------------------------- */
 
+async function sendResumableUpload(task) {
+  const controller = new AbortController();
+  task.abortController = controller;
+  try {
+    let uploadId = task.uploadId || null;
+    let offset = 0;
+    let chunkSize = state.chunkSize || 4 * 1024 * 1024;
+
+    if (uploadId) {
+      const headRes = await fetch(`/api/uploads/${encodeURIComponent(uploadId)}`, {
+        method: 'HEAD',
+        headers: authHeaders(),
+        signal: controller.signal,
+      });
+      if (headRes.ok) {
+        const remoteOffset = Number(headRes.headers.get('upload-offset'));
+        if (Number.isFinite(remoteOffset) && remoteOffset >= 0 && remoteOffset <= task.size) {
+          offset = remoteOffset;
+        }
+      } else {
+        uploadId = null;
+      }
+    }
+
+    if (!uploadId) {
+      const initRes = await fetch('/api/uploads/init', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          name: task.file.name,
+          size: task.size,
+          type: task.file.type || 'application/octet-stream',
+          deviceId: state.device.id,
+          deviceName: state.device.name,
+          deviceKind: state.device.kind,
+          targetDeviceId: task.targetDeviceId || undefined,
+        }),
+        signal: controller.signal,
+      });
+      if (initRes.status === 401) {
+        handleUnauthorized();
+        throw new Error('Authentication required. Please verify this device.');
+      }
+      const initData = await initRes.json().catch(() => null);
+      if (!initRes.ok || !initData?.uploadId) {
+        throw new Error(initData?.error || `Upload failed (${initRes.status}).`);
+      }
+      uploadId = initData.uploadId;
+      task.uploadId = uploadId;
+      offset = Number(initData.offset) || 0;
+      if (Number.isFinite(initData.chunkSize) && initData.chunkSize > 0) chunkSize = initData.chunkSize;
+    }
+
+    while (offset < task.size) {
+      const end = Math.min(offset + chunkSize, task.size);
+      const slice = task.file.slice(offset, end);
+      const patchRes = await fetch(`/api/uploads/${encodeURIComponent(uploadId)}`, {
+        method: 'PATCH',
+        headers: authHeaders({
+          'Content-Type': 'application/octet-stream',
+          'Upload-Offset': String(offset),
+        }),
+        body: slice,
+        signal: controller.signal,
+      });
+      if (patchRes.status === 401) {
+        handleUnauthorized();
+        throw new Error('Authentication required. Please verify this device.');
+      }
+      const patchData = await patchRes.json().catch(() => null);
+      if (patchRes.status === 409 && Number.isFinite(patchData?.offset)) {
+        offset = patchData.offset;
+        continue;
+      }
+      if (!patchRes.ok) {
+        throw new Error(patchData?.error || `Upload failed (${patchRes.status}).`);
+      }
+      offset = Number.isFinite(patchData?.offset) ? patchData.offset : end;
+      task.progress = task.size > 0 ? Math.min(0.99, offset / task.size) : 0.99;
+      updateUploadRow(task);
+    }
+
+    const doneRes = await fetch(`/api/uploads/${encodeURIComponent(uploadId)}/complete`, {
+      method: 'POST',
+      headers: authHeaders(),
+      signal: controller.signal,
+    });
+    const doneData = await doneRes.json().catch(() => null);
+    if (!doneRes.ok || !doneData?.file) {
+      throw new Error(doneData?.error || 'Could not finalize upload.');
+    }
+    task.progress = 1;
+    task.uploadId = null;
+    return doneData.file;
+  } catch (error) {
+    if (error?.name === 'AbortError') {
+      const aborted = new Error('Upload cancelled');
+      aborted.aborted = true;
+      throw aborted;
+    }
+    throw error;
+  } finally {
+    task.abortController = null;
+  }
+}
+
 function queueFiles(fileList) {
   const incoming = Array.from(fileList || []).filter(Boolean);
   if (incoming.length === 0) return;
@@ -1615,6 +2360,9 @@ function queueFiles(fileList) {
       file,
       name: file.name || 'Untitled file',
       size: Number(file.size) || 0,
+      targetDeviceId: state.targetDeviceId || null,
+      uploadId: null,
+      abortController: null,
       status: 'queued',
       progress: 0,
       error: null,
@@ -1780,6 +2528,10 @@ function removeUploadTask(id) {
 }
 
 function sendUpload(task) {
+  const resumableThreshold = Math.max(8 * 1024 * 1024, state.chunkSize * 2);
+  if (task.size >= resumableThreshold) {
+    return sendResumableUpload(task);
+  }
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     task.xhr = xhr;
@@ -1788,6 +2540,7 @@ function sendUpload(task) {
     form.append('deviceId', state.device.id);
     form.append('deviceName', state.device.name);
     form.append('deviceKind', state.device.kind);
+    if (task.targetDeviceId) form.append('targetDeviceId', task.targetDeviceId);
 
     xhr.open('POST', '/api/files', true);
     if (state.accessToken) xhr.setRequestHeader('Authorization', `Bearer ${state.accessToken}`);
@@ -1893,8 +2646,25 @@ function handleUploadAreaClick(event) {
   const action = button.dataset.uploadAction;
 
   if (action === 'cancel') {
-    if (task.status === 'uploading' && task.xhr) task.xhr.abort();
+    if (task.status === 'uploading') {
+      if (task.xhr) task.xhr.abort();
+      if (task.abortController) task.abortController.abort();
+      if (task.uploadId) {
+        fetch(`/api/uploads/${encodeURIComponent(task.uploadId)}`, {
+          method: 'DELETE',
+          headers: authHeaders(),
+        }).catch(() => {});
+        task.uploadId = null;
+      }
+    }
   } else if (action === 'remove') {
+    if (task.uploadId) {
+      fetch(`/api/uploads/${encodeURIComponent(task.uploadId)}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      }).catch(() => {});
+      task.uploadId = null;
+    }
     removeUploadTask(task.id);
     renderUploads();
   } else if (action === 'retry') {

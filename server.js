@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
@@ -13,9 +14,16 @@ import QRCode from 'qrcode';
 import { WebSocketServer, WebSocket } from 'ws';
 
 import { openDeviceManager } from './cli/devices.js';
+import { hashToken, loadPersistedDevices, savePersistedDevices } from './lib/devices-store.js';
+import { streamZipToWritable } from './lib/zip.js';
 
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_MAX_FILE_SIZE = 5 * 1024 * 1024 * 1024; // 5 GB
+const DEFAULT_DISK_BUFFER_BYTES = 100 * 1024 * 1024; // 100 MB safety margin
+const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB
+const DELETE_GRACE_MS = 5000;
+const JOIN_TOKEN_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const MAX_NOTE_LENGTH = 16000;
 const DEVICE_KINDS = new Set(['phone', 'tablet', 'laptop', 'desktop']);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEVICE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
@@ -167,6 +175,42 @@ function parseMaxFileSize(value) {
   return DEFAULT_MAX_FILE_SIZE;
 }
 
+function parseTtlHours(value) {
+  const hours = Number(value);
+  if (Number.isFinite(hours) && hours > 0) return hours;
+  return 0;
+}
+
+function normalizeRecipient(input) {
+  if (!input || typeof input !== 'object') return null;
+  const id = typeof input.id === 'string' && DEVICE_ID_RE.test(input.id) ? input.id : null;
+  if (!id) return null;
+  const kind = DEVICE_KINDS.has(input.kind) ? input.kind : 'desktop';
+  const name = cleanText(input.name, 40) || 'Device';
+  return { id, name, kind };
+}
+
+function extractNoteUrls(text) {
+  const matches = String(text ?? '').match(/https?:\/\/[^\s<>'"]+/gi) || [];
+  const seen = new Set();
+  const urls = [];
+  for (const raw of matches) {
+    const trimmed = raw.replace(/[),.;!?]+$/, '');
+    if (seen.has(trimmed)) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        seen.add(trimmed);
+        urls.push(parsed.href);
+        if (urls.length >= 10) break;
+      }
+    } catch {
+      // Ignore malformed URLs.
+    }
+  }
+  return urls;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Network helpers                                                            */
 /* -------------------------------------------------------------------------- */
@@ -215,7 +259,10 @@ export async function createParcelServer(options = {}) {
   );
   const filesDir = path.join(dataDir, 'files');
   const tmpDir = path.join(dataDir, 'tmp');
+  const resumableDir = path.join(dataDir, 'resumable');
   const metaFile = path.join(dataDir, 'files.json');
+  const notesFile = path.join(dataDir, 'notes.json');
+  const devicesFile = path.join(dataDir, 'devices.json');
   const publicDir = path.resolve(options.publicDir || path.join(ROOT_DIR, 'public'));
   const initialPort =
     options.port !== undefined ? Number(options.port) : Number(process.env.PORT) || 3000;
@@ -224,6 +271,18 @@ export async function createParcelServer(options = {}) {
     options.maxFileSize !== undefined
       ? Number(options.maxFileSize)
       : parseMaxFileSize(process.env.MAX_FILE_SIZE_MB);
+  const diskBufferBytes =
+    options.diskBufferBytes !== undefined
+      ? Number(options.diskBufferBytes)
+      : DEFAULT_DISK_BUFFER_BYTES;
+  const fileTtlHours = parseTtlHours(
+    options.fileTtlHours !== undefined ? options.fileTtlHours : process.env.FILE_TTL_HOURS
+  );
+  const fileTtlMs = fileTtlHours > 0 ? Math.round(fileTtlHours * 60 * 60 * 1000) : 0;
+  const deleteGraceMs =
+    options.deleteGraceMs !== undefined ? Number(options.deleteGraceMs) : DELETE_GRACE_MS;
+  const chunkSize =
+    options.chunkSize !== undefined ? Number(options.chunkSize) : DEFAULT_CHUNK_SIZE;
   const publicUrl = String(
     options.publicUrl !== undefined ? options.publicUrl : process.env.PUBLIC_URL || ''
   ).replace(/\/+$/, '');
@@ -231,20 +290,38 @@ export async function createParcelServer(options = {}) {
     options.hostIp !== undefined ? options.hostIp : process.env.HOST_IP || '';
   const quiet = options.quiet === true;
   const log = typeof options.log === 'function' ? options.log : (message) => console.log(message);
+  const onPendingAuth = typeof options.onPendingAuth === 'function' ? options.onPendingAuth : null;
+  const storageStatsProvider =
+    typeof options.storageInfo === 'function' ? options.storageInfo : null;
 
   await fsp.mkdir(filesDir, { recursive: true });
   await fsp.rm(tmpDir, { recursive: true, force: true });
   await fsp.mkdir(tmpDir, { recursive: true });
+  await fsp.rm(resumableDir, { recursive: true, force: true });
+  await fsp.mkdir(resumableDir, { recursive: true });
 
   /** @type {Map<string, any>} */
   const files = new Map();
+  /** @type {Map<string, { meta: any, timer: NodeJS.Timeout, expiresAt: number }>} */
+  const trashedFiles = new Map();
+  /** @type {Map<string, any>} */
+  const notes = new Map();
+  /** @type {Map<string, any>} */
+  const resumableUploads = new Map();
+  /** @type {Map<string, { createdAt: number, expiresAt: number }>} */
+  const joinTokens = new Map();
 
   // Restore metadata from the previous run and drop entries whose bytes vanished.
   try {
     const raw = JSON.parse(await fsp.readFile(metaFile, 'utf8'));
     if (Array.isArray(raw)) {
+      const nowMs = Date.now();
       for (const item of raw) {
         if (!item || !UUID_RE.test(String(item.id))) continue;
+        if (item.expiresAt && Date.parse(item.expiresAt) <= nowMs) {
+          await fsp.rm(path.join(filesDir, item.id), { force: true }).catch(() => {});
+          continue;
+        }
         try {
           await fsp.access(path.join(filesDir, item.id));
         } catch {
@@ -258,13 +335,42 @@ export async function createParcelServer(options = {}) {
           type,
           preview: previewCategoryFor(type),
           uploadedAt: item.uploadedAt || new Date().toISOString(),
+          expiresAt: item.expiresAt || null,
           uploader: normalizeDevice(item.uploader),
+          recipient: normalizeRecipient(item.recipient),
         });
       }
     }
   } catch (error) {
     if (error?.code !== 'ENOENT') {
       console.warn(`[parcel] Could not read saved file list: ${error.message}`);
+    }
+  }
+
+  // Restore shared notes/links from previous run.
+  try {
+    const rawNotes = JSON.parse(await fsp.readFile(notesFile, 'utf8'));
+    if (Array.isArray(rawNotes)) {
+      const nowMs = Date.now();
+      for (const item of rawNotes) {
+        if (!item || !UUID_RE.test(String(item.id))) continue;
+        if (item.expiresAt && Date.parse(item.expiresAt) <= nowMs) continue;
+        const text = String(item.text ?? '').slice(0, MAX_NOTE_LENGTH).trim();
+        if (!text) continue;
+        notes.set(item.id, {
+          id: item.id,
+          text,
+          urls: extractNoteUrls(text),
+          createdAt: item.createdAt || new Date().toISOString(),
+          expiresAt: item.expiresAt || null,
+          sender: normalizeDevice(item.sender),
+          recipient: normalizeRecipient(item.recipient),
+        });
+      }
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      console.warn(`[parcel] Could not read saved notes list: ${error.message}`);
     }
   }
 
@@ -283,6 +389,44 @@ export async function createParcelServer(options = {}) {
     return saveChain;
   }
 
+  let saveNotesChain = Promise.resolve();
+  function saveNotes() {
+    const snapshot = JSON.stringify([...notes.values()], null, 2);
+    saveNotesChain = saveNotesChain
+      .then(async () => {
+        const temp = `${notesFile}.${process.pid}.tmp`;
+        await fsp.writeFile(temp, snapshot, 'utf8');
+        await fsp.rename(temp, notesFile);
+      })
+      .catch((error) => {
+        console.error(`[parcel] Could not save notes list: ${error.message}`);
+      });
+    return saveNotesChain;
+  }
+
+  let saveDevicesChain = Promise.resolve();
+  function saveDevices() {
+    const records = [];
+    for (const [id, entry] of deviceRegistry.entries()) {
+      const tokenHash = deviceTokenHashMap.get(id);
+      if (!tokenHash) continue;
+      records.push({
+        id,
+        name: entry.name,
+        kind: entry.kind,
+        tokenHash,
+        joinedAt: entry.joinedAt,
+        lastSeenAt: entry.lastSeenAt,
+      });
+    }
+    saveDevicesChain = saveDevicesChain
+      .then(() => savePersistedDevices(devicesFile, records))
+      .catch((error) => {
+        console.error(`[parcel] Could not save devices list: ${error.message}`);
+      });
+    return saveDevicesChain;
+  }
+
   function uniqueName(desired) {
     const taken = new Set([...files.values()].map((file) => file.name.toLowerCase()));
     if (!taken.has(desired.toLowerCase())) return desired;
@@ -297,15 +441,48 @@ export async function createParcelServer(options = {}) {
     return `${base} (${Date.now()})${ext}`;
   }
 
-  function sortedFiles() {
-    return [...files.values()].sort((a, b) =>
-      String(b.uploadedAt).localeCompare(String(a.uploadedAt))
-    );
+  function canDeviceSee(item, deviceId) {
+    if (!item?.recipient) return true;
+    if (!deviceId) return false;
+    const ownerId = item.uploader?.id || item.sender?.id || null;
+    return ownerId === deviceId || item.recipient.id === deviceId;
   }
 
-  function totalSharedBytes() {
+  function resolveRecipient(targetDeviceId) {
+    if (typeof targetDeviceId !== 'string' || !DEVICE_ID_RE.test(targetDeviceId)) return null;
+    const entry = deviceRegistry.get(targetDeviceId);
+    if (entry) return { id: entry.id, name: entry.name, kind: entry.kind };
+    for (const conn of connections.values()) {
+      if (conn.id === targetDeviceId) {
+        return { id: conn.id, name: conn.name, kind: conn.kind };
+      }
+    }
+    return null;
+  }
+
+  function computeExpiresAt() {
+    if (fileTtlMs <= 0) return null;
+    return new Date(Date.now() + fileTtlMs).toISOString();
+  }
+
+  function sortedFiles(viewerDeviceId = null) {
+    return [...files.values()]
+      .filter((file) => (viewerDeviceId === null ? true : canDeviceSee(file, viewerDeviceId)))
+      .sort((a, b) => String(b.uploadedAt).localeCompare(String(a.uploadedAt)));
+  }
+
+  function sortedNotes(viewerDeviceId = null) {
+    return [...notes.values()]
+      .filter((note) => (viewerDeviceId === null ? true : canDeviceSee(note, viewerDeviceId)))
+      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  }
+
+  function totalSharedBytes(viewerDeviceId = null) {
     let total = 0;
-    for (const file of files.values()) total += Number(file.size) || 0;
+    for (const file of files.values()) {
+      if (viewerDeviceId !== null && !canDeviceSee(file, viewerDeviceId)) continue;
+      total += Number(file.size) || 0;
+    }
     return total;
   }
 
@@ -317,7 +494,21 @@ export async function createParcelServer(options = {}) {
       type: meta.type,
       preview: meta.preview,
       uploadedAt: meta.uploadedAt,
+      expiresAt: meta.expiresAt || null,
       uploader: meta.uploader,
+      recipient: meta.recipient || null,
+    };
+  }
+
+  function noteView(item) {
+    return {
+      id: item.id,
+      text: item.text,
+      urls: item.urls || extractNoteUrls(item.text),
+      createdAt: item.createdAt,
+      expiresAt: item.expiresAt || null,
+      sender: item.sender,
+      recipient: item.recipient || null,
     };
   }
 
@@ -394,6 +585,9 @@ export async function createParcelServer(options = {}) {
   }
 
   async function storageInfo() {
+    if (storageStatsProvider) {
+      return await storageStatsProvider();
+    }
     try {
       const stats = await fsp.statfs(dataDir);
       const freeBytes = Number(stats.bavail) * Number(stats.bsize);
@@ -405,6 +599,43 @@ export async function createParcelServer(options = {}) {
     }
   }
 
+  async function checkDiskSpace(expectedBytes = 0) {
+    const info = await storageInfo();
+    if (!info || !Number.isFinite(info.freeBytes)) return { ok: true, freeBytes: null };
+    const needed = Math.max(0, Number(expectedBytes) || 0) + Math.max(0, diskBufferBytes);
+    if (info.freeBytes < needed) {
+      return { ok: false, freeBytes: info.freeBytes, requiredBytes: needed };
+    }
+    return { ok: true, freeBytes: info.freeBytes };
+  }
+
+  function createJoinToken() {
+    const now = Date.now();
+    for (const [key, meta] of joinTokens.entries()) {
+      if (meta.expiresAt <= now) joinTokens.delete(key);
+    }
+    const token = crypto.randomBytes(18).toString('base64url');
+    const expiresAt = now + JOIN_TOKEN_TTL_MS;
+    joinTokens.set(token, { createdAt: now, expiresAt });
+    return { token, expiresAt: new Date(expiresAt).toISOString() };
+  }
+
+  function consumeJoinToken(token) {
+    if (typeof token !== 'string' || !token) return false;
+    const entry = joinTokens.get(token);
+    if (!entry) return false;
+    joinTokens.delete(token);
+    return entry.expiresAt > Date.now();
+  }
+
+  function createJoinUrl() {
+    const base = resolveJoinUrl(currentPort());
+    if (!base) return null;
+    const { token, expiresAt } = createJoinToken();
+    const sep = base.includes('?') ? '&' : '?';
+    return { url: `${base}${sep}join=${encodeURIComponent(token)}`, token, expiresAt };
+  }
+
   function currentPort() {
     const address = server.address();
     return address && typeof address === 'object' ? address.port : initialPort;
@@ -413,10 +644,10 @@ export async function createParcelServer(options = {}) {
   /* --------------------------- Auth & sessions ---------------------------- */
 
   const AUTH_COOKIE_NAME = 'parcel_token';
-  /** @type {Map<string, string>} - token -> deviceId */
-  const tokenToDevice = new Map();
-  /** @type {Map<string, string>} - deviceId -> token */
-  const deviceTokenMap = new Map();
+  /** @type {Map<string, string>} - tokenHash -> deviceId */
+  const tokenHashToDevice = new Map();
+  /** @type {Map<string, string>} - deviceId -> tokenHash */
+  const deviceTokenHashMap = new Map();
   const MAX_AUTH_ATTEMPTS = 5;
 
   function parseCookies(header) {
@@ -448,12 +679,26 @@ export async function createParcelServer(options = {}) {
     return typeof cookieToken === 'string' && cookieToken ? cookieToken : null;
   }
 
+  function lookupDeviceByToken(token) {
+    if (typeof token !== 'string' || !token) return null;
+    return tokenHashToDevice.get(hashToken(token)) || null;
+  }
+
   function isValidToken(token, expectedDeviceId = null) {
-    if (typeof token !== 'string' || !token) return false;
-    const ownerId = tokenToDevice.get(token);
+    const ownerId = lookupDeviceByToken(token);
     if (!ownerId) return false;
     if (expectedDeviceId && ownerId !== expectedDeviceId) return false;
     return true;
+  }
+
+  function issueTokenForDevice(deviceId) {
+    const previousHash = deviceTokenHashMap.get(deviceId);
+    if (previousHash) tokenHashToDevice.delete(previousHash);
+    const token = generateToken();
+    const tokenHash = hashToken(token);
+    tokenHashToDevice.set(tokenHash, deviceId);
+    deviceTokenHashMap.set(deviceId, tokenHash);
+    return token;
   }
 
   function setAuthCookie(res, token) {
@@ -473,7 +718,8 @@ export async function createParcelServer(options = {}) {
 
   function requireAuth(req, res, next) {
     const token = extractAuthToken(req);
-    if (!isValidToken(token)) {
+    const deviceId = lookupDeviceByToken(token);
+    if (!deviceId) {
       res.setHeader('Cache-Control', 'no-store');
       res.status(401).json({
         error: 'Authentication required. Verify this device first.',
@@ -482,8 +728,53 @@ export async function createParcelServer(options = {}) {
       return;
     }
     req.authToken = token;
-    req.deviceId = tokenToDevice.get(token);
+    req.deviceId = deviceId;
     next();
+  }
+
+  /* ----------------------------- Soft trash ------------------------------- */
+
+  function finalizeTrashedFile(id) {
+    const entry = trashedFiles.get(id);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    trashedFiles.delete(id);
+    fsp.rm(path.join(filesDir, id), { force: true }).catch(() => {});
+  }
+
+  function removeFileRecord(meta, { grace = false, reason = 'deleted' } = {}) {
+    files.delete(meta.id);
+    if (grace && deleteGraceMs > 0) {
+      const existing = trashedFiles.get(meta.id);
+      if (existing) clearTimeout(existing.timer);
+      const timer = setTimeout(() => finalizeTrashedFile(meta.id), deleteGraceMs);
+      timer.unref?.();
+      trashedFiles.set(meta.id, {
+        meta,
+        timer,
+        expiresAt: Date.now() + deleteGraceMs,
+      });
+      broadcastVisible(meta, 'file:removed', {
+        id: meta.id,
+        name: meta.name,
+        reason,
+        undoable: true,
+        expiresInMs: deleteGraceMs,
+      });
+      return { undoable: true, expiresInMs: deleteGraceMs };
+    }
+    fsp.rm(path.join(filesDir, meta.id), { force: true }).catch(() => {});
+    broadcastVisible(meta, 'file:removed', { id: meta.id, name: meta.name, reason });
+    return { undoable: false };
+  }
+
+  function restoreTrashedFile(id) {
+    const entry = trashedFiles.get(id);
+    if (!entry) return null;
+    clearTimeout(entry.timer);
+    trashedFiles.delete(id);
+    files.set(id, entry.meta);
+    return entry.meta;
   }
 
   /* --------------------------------- API ---------------------------------- */
@@ -526,6 +817,9 @@ export async function createParcelServer(options = {}) {
         localUrl: `http://localhost:${port}`,
         qrDataUrl: await qrFor(joinUrl),
         maxFileSize,
+        chunkSize,
+        fileTtlHours,
+        deleteGraceMs,
         storage: await storageInfo(),
       });
     } catch (error) {
@@ -533,15 +827,374 @@ export async function createParcelServer(options = {}) {
     }
   });
 
-  app.get('/api/files', requireAuth, (_req, res) => {
+  app.post('/api/join-link', requireAuth, async (_req, res, next) => {
+    try {
+      const created = createJoinUrl();
+      if (!created) {
+        res.status(503).json({ error: 'No LAN address available for a join link.' });
+        return;
+      }
+      const qrDataUrl = await QRCode.toDataURL(created.url, {
+        errorCorrectionLevel: 'M',
+        margin: 1,
+        width: 520,
+        color: { dark: '#1e1c19', light: '#f7f3ea' },
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        url: created.url,
+        qrDataUrl,
+        expiresAt: created.expiresAt,
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  /* -------------------------------- Notes --------------------------------- */
+
+  app.get('/api/notes', requireAuth, (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
-      files: sortedFiles().map(fileView),
-      totalBytes: totalSharedBytes(),
+      notes: sortedNotes(req.deviceId).map(noteView),
     });
   });
 
-  app.post('/api/files', requireAuth, (req, res) => {
+  app.post('/api/notes', requireAuth, express.json({ limit: '32kb' }), async (req, res) => {
+    const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
+    const text = rawText.replace(/\r\n/g, '\n').trim();
+    if (!text) {
+      res.status(400).json({ error: 'Enter some text or a link first.', code: 'EMPTY_NOTE' });
+      return;
+    }
+    if (text.length > MAX_NOTE_LENGTH) {
+      res.status(413).json({ error: `Notes are limited to ${MAX_NOTE_LENGTH} characters.`, code: 'NOTE_TOO_LARGE' });
+      return;
+    }
+    const registered = deviceRegistry.get(req.deviceId);
+    const sender = normalizeDevice({
+      id: req.deviceId,
+      name: registered?.name || req.body?.deviceName,
+      kind: registered?.kind || req.body?.deviceKind,
+    });
+    const recipient = resolveRecipient(req.body?.targetDeviceId);
+    const note = {
+      id: crypto.randomUUID(),
+      text,
+      urls: extractNoteUrls(text),
+      createdAt: new Date().toISOString(),
+      expiresAt: computeExpiresAt(),
+      sender,
+      recipient,
+    };
+    notes.set(note.id, note);
+    await saveNotes();
+    const view = noteView(note);
+    broadcastVisible(note, 'note:added', { note: view });
+    res.status(201).json({ note: view });
+  });
+
+  app.delete('/api/notes/:id', requireAuth, async (req, res) => {
+    const note = notes.get(req.params.id);
+    if (!note || !canDeviceSee(note, req.deviceId)) {
+      res.status(404).json({ error: 'That note is no longer here.' });
+      return;
+    }
+    notes.delete(note.id);
+    await saveNotes();
+    broadcastVisible(note, 'note:removed', { id: note.id });
+    res.json({ ok: true, id: note.id });
+  });
+
+  app.delete('/api/notes', requireAuth, async (req, res) => {
+    const visible = [...notes.values()].filter((note) => canDeviceSee(note, req.deviceId));
+    for (const note of visible) {
+      notes.delete(note.id);
+      broadcastVisible(note, 'note:removed', { id: note.id });
+    }
+    if (visible.length > 0) await saveNotes();
+    res.json({ ok: true, removed: visible.length });
+  });
+
+  /* --------------------------- Resumable uploads -------------------------- */
+
+  app.post('/api/uploads/init', requireAuth, express.json({ limit: '8kb' }), async (req, res) => {
+    const name = cleanFilename(req.body?.name);
+    const size = Number(req.body?.size);
+    if (!Number.isFinite(size) || size < 0) {
+      res.status(400).json({ error: 'Invalid file size.', code: 'INVALID_SIZE' });
+      return;
+    }
+    if (size > maxFileSize) {
+      res.status(413).json({
+        error: `That file is larger than the ${formatBytes(maxFileSize)} limit.`,
+        code: 'FILE_TOO_LARGE',
+      });
+      return;
+    }
+    const space = await checkDiskSpace(size);
+    if (!space.ok) {
+      res.status(507).json({
+        error: `Not enough free disk space (${formatBytes(space.freeBytes)} available).`,
+        code: 'INSUFFICIENT_STORAGE',
+      });
+      return;
+    }
+    const uploadId = crypto.randomUUID();
+    const partPath = path.join(resumableDir, `${uploadId}.part`);
+    await fsp.writeFile(partPath, Buffer.alloc(0));
+
+    const registered = deviceRegistry.get(req.deviceId);
+    const uploader = normalizeDevice({
+      id: req.deviceId,
+      name: registered?.name || req.body?.deviceName,
+      kind: req.body?.deviceKind || registered?.kind,
+    });
+    const session = {
+      id: uploadId,
+      ownerDeviceId: req.deviceId,
+      name,
+      size,
+      type: normalizeMime(req.body?.type, name),
+      offset: 0,
+      partPath,
+      uploader,
+      recipient: resolveRecipient(req.body?.targetDeviceId),
+      createdAt: Date.now(),
+      writing: false,
+    };
+    resumableUploads.set(uploadId, session);
+    res.status(201).json({ uploadId, offset: 0, chunkSize });
+  });
+
+  app.head('/api/uploads/:uploadId', requireAuth, (req, res) => {
+    const session = resumableUploads.get(req.params.uploadId);
+    if (!session || session.ownerDeviceId !== req.deviceId) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Upload-Offset', String(session.offset));
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).end();
+  });
+
+  app.patch(
+    '/api/uploads/:uploadId',
+    requireAuth,
+    express.raw({ type: () => true, limit: Math.max(chunkSize * 2, 16 * 1024 * 1024) }),
+    async (req, res) => {
+      const session = resumableUploads.get(req.params.uploadId);
+      if (!session || session.ownerDeviceId !== req.deviceId) {
+        res.status(404).json({ error: 'Upload session not found.', code: 'UPLOAD_NOT_FOUND' });
+        return;
+      }
+      if (session.writing) {
+        res.status(409).json({ error: 'Another chunk is currently being written.', code: 'UPLOAD_BUSY' });
+        return;
+      }
+      const headerOffset = Number(req.headers['upload-offset']);
+      if (!Number.isFinite(headerOffset) || headerOffset !== session.offset) {
+        res.setHeader('Upload-Offset', String(session.offset));
+        res.status(409).json({
+          error: 'Upload offset mismatch.',
+          code: 'OFFSET_MISMATCH',
+          offset: session.offset,
+        });
+        return;
+      }
+      const chunk = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (session.offset + chunk.length > session.size || session.offset + chunk.length > maxFileSize) {
+        res.status(413).json({
+          error: 'Chunk exceeds expected file size.',
+          code: 'FILE_TOO_LARGE',
+        });
+        return;
+      }
+      const space = await checkDiskSpace(chunk.length);
+      if (!space.ok) {
+        res.status(507).json({
+          error: `Not enough free disk space (${formatBytes(space.freeBytes)} available).`,
+          code: 'INSUFFICIENT_STORAGE',
+        });
+        return;
+      }
+      session.writing = true;
+      try {
+        if (chunk.length > 0) {
+          await fsp.appendFile(session.partPath, chunk);
+          session.offset += chunk.length;
+        }
+        res.setHeader('Upload-Offset', String(session.offset));
+        res.json({ offset: session.offset });
+      } catch (error) {
+        console.error(`[parcel] Could not append upload chunk: ${error.message}`);
+        res.status(500).json({ error: 'Could not write upload chunk.', code: 'CHUNK_FAILED' });
+      } finally {
+        session.writing = false;
+      }
+    }
+  );
+
+  app.post('/api/uploads/:uploadId/complete', requireAuth, async (req, res) => {
+    const session = resumableUploads.get(req.params.uploadId);
+    if (!session || session.ownerDeviceId !== req.deviceId) {
+      res.status(404).json({ error: 'Upload session not found.', code: 'UPLOAD_NOT_FOUND' });
+      return;
+    }
+    if (session.offset !== session.size) {
+      res.status(409).json({
+        error: 'Upload is incomplete.',
+        code: 'UPLOAD_INCOMPLETE',
+        offset: session.offset,
+        size: session.size,
+      });
+      return;
+    }
+    const id = crypto.randomUUID();
+    const finalPath = path.join(filesDir, id);
+    const meta = {
+      id,
+      name: uniqueName(session.name),
+      size: session.size,
+      type: session.type,
+      preview: previewCategoryFor(session.type),
+      uploadedAt: new Date().toISOString(),
+      expiresAt: computeExpiresAt(),
+      uploader: session.uploader,
+      recipient: session.recipient,
+    };
+    try {
+      await fsp.rename(session.partPath, finalPath);
+      resumableUploads.delete(session.id);
+      files.set(id, meta);
+      await saveMeta();
+      const view = fileView(meta);
+      broadcastVisible(meta, 'file:added', { file: view });
+      res.status(201).json({ file: view });
+    } catch (error) {
+      console.error(`[parcel] Could not finalize upload: ${error.message}`);
+      res.status(500).json({ error: 'Could not finalize upload.', code: 'SAVE_FAILED' });
+    }
+  });
+
+  app.delete('/api/uploads/:uploadId', requireAuth, async (req, res) => {
+    const session = resumableUploads.get(req.params.uploadId);
+    if (!session || session.ownerDeviceId !== req.deviceId) {
+      res.status(404).json({ error: 'Upload session not found.' });
+      return;
+    }
+    resumableUploads.delete(session.id);
+    await fsp.rm(session.partPath, { force: true }).catch(() => {});
+    res.json({ ok: true });
+  });
+
+  /* -------------------------------- Files --------------------------------- */
+
+  app.get('/api/files', requireAuth, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      files: sortedFiles(req.deviceId).map(fileView),
+      totalBytes: totalSharedBytes(req.deviceId),
+    });
+  });
+
+  // Must be registered BEFORE /api/files/:id/*
+  app.get('/api/files/archive', requireAuth, async (req, res) => {
+    const rawIds = typeof req.query.ids === 'string' ? req.query.ids.trim() : '';
+    const requestedIds = rawIds
+      ? new Set(rawIds.split(',').map((s) => s.trim()).filter(Boolean))
+      : null;
+    const selected = sortedFiles(req.deviceId).filter(
+      (meta) => !requestedIds || requestedIds.has(meta.id)
+    );
+    if (selected.length === 0) {
+      res.status(404).json({ error: 'No matching files to download.' });
+      return;
+    }
+    const entries = [];
+    for (const meta of selected) {
+      const filePath = path.join(filesDir, meta.id);
+      try {
+        await fsp.access(filePath);
+        entries.push({
+          name: meta.name,
+          path: filePath,
+          date: new Date(meta.uploadedAt || Date.now()),
+        });
+      } catch {
+        // Skip vanished files gracefully.
+      }
+    }
+    if (entries.length === 0) {
+      res.status(404).json({ error: 'No available files to archive.' });
+      return;
+    }
+    const stamp = new Date().toISOString().slice(0, 10);
+    const zipName = `parcel-${stamp}.zip`;
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', contentDisposition(zipName, 'attachment'));
+    res.setHeader('Cache-Control', 'private, no-store');
+    try {
+      await streamZipToWritable(entries, res);
+      if (!res.writableEnded) res.end();
+    } catch (error) {
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Could not create archive.' });
+      } else {
+        res.destroy(error);
+      }
+    }
+  });
+
+  app.post('/api/files/bulk-delete', requireAuth, express.json({ limit: '32kb' }), async (req, res) => {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const grace = Boolean(req.body?.grace);
+    const removed = [];
+    for (const id of ids) {
+      const meta = files.get(String(id));
+      if (!meta || !canDeviceSee(meta, req.deviceId)) continue;
+      const result = removeFileRecord(meta, { grace });
+      removed.push({ id: meta.id, name: meta.name, undoable: result.undoable });
+    }
+    if (removed.length > 0) await saveMeta();
+    res.json({ ok: true, removed, undoable: grace && removed.length > 0, expiresInMs: grace ? deleteGraceMs : 0 });
+  });
+
+  app.post('/api/files/clear', requireAuth, express.json({ limit: '4kb' }), async (req, res) => {
+    const grace = Boolean(req.body?.grace);
+    const visible = sortedFiles(req.deviceId);
+    const removed = [];
+    for (const meta of visible) {
+      const result = removeFileRecord(meta, { grace });
+      removed.push({ id: meta.id, name: meta.name, undoable: result.undoable });
+    }
+    if (removed.length > 0) await saveMeta();
+    res.json({ ok: true, removed, undoable: grace && removed.length > 0, expiresInMs: grace ? deleteGraceMs : 0 });
+  });
+
+  app.post('/api/files/:id/restore', requireAuth, async (req, res) => {
+    const entry = trashedFiles.get(req.params.id);
+    if (!entry || !canDeviceSee(entry.meta, req.deviceId)) {
+      res.status(404).json({ error: 'That file can no longer be restored.' });
+      return;
+    }
+    const meta = restoreTrashedFile(req.params.id);
+    await saveMeta();
+    const view = fileView(meta);
+    broadcastVisible(meta, 'file:added', { file: view, restored: true });
+    res.json({ ok: true, file: view });
+  });
+
+  app.post('/api/files', requireAuth, async (req, res) => {
+    const declaredLength = Number(req.headers['content-length']) || 0;
+    const precheck = await checkDiskSpace(declaredLength);
+    if (!precheck.ok) {
+      res.status(507).json({
+        error: `Not enough free disk space (${formatBytes(precheck.freeBytes)} available).`,
+        code: 'INSUFFICIENT_STORAGE',
+      });
+      return;
+    }
     uploadOne(req, res, async (uploadError) => {
       if (uploadError) {
         if (req.file?.path) {
@@ -599,6 +1252,7 @@ export async function createParcelServer(options = {}) {
         const finalPath = path.join(filesDir, id);
         const type = normalizeMime(req.file.mimetype, req.file.originalname);
         const name = uniqueName(cleanFilename(req.file.originalname));
+        const recipient = resolveRecipient(req.body?.targetDeviceId);
         const meta = {
           id,
           name,
@@ -606,7 +1260,9 @@ export async function createParcelServer(options = {}) {
           type,
           preview: previewCategoryFor(type),
           uploadedAt: new Date().toISOString(),
+          expiresAt: computeExpiresAt(),
           uploader: device,
+          recipient,
         };
 
         await fsp.rename(tempPath, finalPath);
@@ -614,7 +1270,7 @@ export async function createParcelServer(options = {}) {
         await saveMeta();
 
         const view = fileView(meta);
-        broadcast('file:added', { file: view });
+        broadcastVisible(meta, 'file:added', { file: view });
         res.status(201).json({ file: view });
       } catch (error) {
         if (tempPath) await fsp.rm(tempPath, { force: true }).catch(() => {});
@@ -628,7 +1284,7 @@ export async function createParcelServer(options = {}) {
 
   app.get('/api/files/:id/download', requireAuth, (req, res, next) => {
     const meta = files.get(req.params.id);
-    if (!meta) {
+    if (!meta || !canDeviceSee(meta, req.deviceId)) {
       res.status(404).json({ error: 'That file is no longer here.' });
       return;
     }
@@ -664,7 +1320,7 @@ export async function createParcelServer(options = {}) {
 
   app.get('/api/files/:id/raw', requireAuth, (req, res, next) => {
     const meta = files.get(req.params.id);
-    if (!meta) {
+    if (!meta || !canDeviceSee(meta, req.deviceId)) {
       res.status(404).json({ error: 'That file is no longer here.' });
       return;
     }
@@ -705,16 +1361,24 @@ export async function createParcelServer(options = {}) {
 
   app.delete('/api/files/:id', requireAuth, async (req, res, next) => {
     const meta = files.get(req.params.id);
-    if (!meta) {
+    if (!meta || !canDeviceSee(meta, req.deviceId)) {
       res.status(404).json({ error: 'That file is no longer here.' });
       return;
     }
+    const grace = req.query.grace === '1' || req.query.grace === 'true';
     try {
-      files.delete(meta.id);
-      await fsp.rm(path.join(filesDir, meta.id), { force: true });
+      const result = removeFileRecord(meta, { grace });
       await saveMeta();
-      broadcast('file:removed', { id: meta.id, name: meta.name });
-      res.json({ ok: true, id: meta.id });
+      if (grace) {
+        res.json({
+          ok: true,
+          id: meta.id,
+          undoable: result.undoable,
+          expiresInMs: result.expiresInMs || 0,
+        });
+      } else {
+        res.json({ ok: true, id: meta.id });
+      }
     } catch (error) {
       next(error);
     }
@@ -767,6 +1431,20 @@ export async function createParcelServer(options = {}) {
   /** @type {Map<WebSocket, { id: string, name: string, kind: string, joinedAt: string, pin: string, authenticated: boolean, authAttempts: number, token: string | null }>} */
   const connections = new Map();
 
+  // Restore verified devices (hashed tokens only) so restarts keep trusted devices signed in.
+  const persistedDevices = await loadPersistedDevices(devicesFile);
+  for (const entry of persistedDevices) {
+    deviceRegistry.set(entry.id, {
+      id: entry.id,
+      name: cleanText(entry.name, 40) || 'Device',
+      kind: DEVICE_KINDS.has(entry.kind) ? entry.kind : 'desktop',
+      joinedAt: entry.joinedAt || new Date().toISOString(),
+      lastSeenAt: entry.lastSeenAt || entry.joinedAt || new Date().toISOString(),
+    });
+    tokenHashToDevice.set(entry.tokenHash, entry.id);
+    deviceTokenHashMap.set(entry.id, entry.tokenHash);
+  }
+
   function rememberDevice(device, joinedAt) {
     const now = new Date().toISOString();
     const existing = deviceRegistry.get(device.id);
@@ -784,7 +1462,7 @@ export async function createParcelServer(options = {}) {
     const byId = new Map();
 
     for (const [id, entry] of deviceRegistry.entries()) {
-      const hasToken = deviceTokenMap.has(id);
+      const hasToken = deviceTokenHashMap.has(id);
       byId.set(id, {
         id,
         name: entry.name,
@@ -806,7 +1484,7 @@ export async function createParcelServer(options = {}) {
         online: false,
         authenticated: false,
         socketCount: 0,
-        hasToken: deviceTokenMap.has(conn.id),
+        hasToken: deviceTokenHashMap.has(conn.id),
         joinedAt: conn.joinedAt,
         lastSeenAt: conn.joinedAt,
       };
@@ -815,7 +1493,7 @@ export async function createParcelServer(options = {}) {
       current.online = true;
       current.authenticated = current.authenticated || Boolean(conn.authenticated);
       current.socketCount += 1;
-      current.hasToken = current.hasToken || deviceTokenMap.has(conn.id);
+      current.hasToken = current.hasToken || deviceTokenHashMap.has(conn.id);
       byId.set(conn.id, current);
     }
 
@@ -829,6 +1507,89 @@ export async function createParcelServer(options = {}) {
       });
   }
 
+  function listPendingDevices() {
+    const pending = [];
+    for (const conn of connections.values()) {
+      if (!conn.authenticated) {
+        pending.push({
+          id: conn.id,
+          name: conn.name,
+          kind: conn.kind,
+          pin: conn.pin,
+          joinedAt: conn.joinedAt,
+        });
+      }
+    }
+    return pending.sort((a, b) => String(b.joinedAt).localeCompare(String(a.joinedAt)));
+  }
+
+  function approvePendingDevice(deviceId = null) {
+    let targetWs = null;
+    let targetConn = null;
+    for (const [ws, conn] of connections.entries()) {
+      if (conn.authenticated) continue;
+      if (deviceId && conn.id !== deviceId) continue;
+      if (!targetConn || String(conn.joinedAt).localeCompare(String(targetConn.joinedAt)) >= 0) {
+        targetWs = ws;
+        targetConn = conn;
+      }
+    }
+    if (!targetWs || !targetConn) {
+      return { ok: false, reason: 'No pending device to approve.' };
+    }
+    const token = issueTokenForDevice(targetConn.id);
+    const candidateName = checkDeviceNameUnique(targetConn.name, targetConn.id)
+      ? targetConn.name
+      : makeUniqueDeviceName(targetConn.name, targetConn.id);
+    targetConn.name = candidateName;
+    targetConn.authenticated = true;
+    targetConn.authAttempts = 0;
+    targetConn.token = token;
+    updateDeviceName(targetConn.id, candidateName);
+    rememberDevice({ id: targetConn.id, name: candidateName, kind: targetConn.kind }, targetConn.joinedAt);
+    saveDevices();
+    send(targetWs, 'auth:success', {
+      token,
+      device: { id: targetConn.id, name: candidateName, kind: targetConn.kind },
+      method: 'host-approve',
+    });
+    broadcastPresence();
+    return {
+      ok: true,
+      device: { id: targetConn.id, name: candidateName, kind: targetConn.kind },
+      token,
+    };
+  }
+
+  function rejectPendingDevice(deviceId = null) {
+    let targetWs = null;
+    let targetConn = null;
+    for (const [ws, conn] of connections.entries()) {
+      if (conn.authenticated) continue;
+      if (deviceId && conn.id !== deviceId) continue;
+      if (!targetConn || String(conn.joinedAt).localeCompare(String(targetConn.joinedAt)) >= 0) {
+        targetWs = ws;
+        targetConn = conn;
+      }
+    }
+    if (!targetWs || !targetConn) {
+      return { ok: false, reason: 'No pending device to reject.' };
+    }
+    const name = targetConn.name;
+    const id = targetConn.id;
+    send(targetWs, 'auth:failed', {
+      code: 'HOST_REJECTED',
+      reason: 'Connection was declined from the host terminal.',
+      attemptsLeft: 0,
+    });
+    try {
+      targetWs.close(4003, 'Connection rejected');
+    } catch {
+      targetWs.terminate();
+    }
+    return { ok: true, id, name };
+  }
+
   function revokeDevice(deviceId) {
     if (typeof deviceId !== 'string' || !deviceId) {
       return { ok: false, id: deviceId, name: null, closedSockets: 0, revokedToken: false };
@@ -836,15 +1597,15 @@ export async function createParcelServer(options = {}) {
 
     let name = deviceRegistry.get(deviceId)?.name || null;
     let revokedToken = false;
-    const activeToken = deviceTokenMap.get(deviceId);
-    if (activeToken) {
-      deviceTokenMap.delete(deviceId);
-      tokenToDevice.delete(activeToken);
+    const activeTokenHash = deviceTokenHashMap.get(deviceId);
+    if (activeTokenHash) {
+      deviceTokenHashMap.delete(deviceId);
+      tokenHashToDevice.delete(activeTokenHash);
       revokedToken = true;
     }
-    for (const [token, ownerId] of tokenToDevice.entries()) {
+    for (const [tokenHash, ownerId] of tokenHashToDevice.entries()) {
       if (ownerId === deviceId) {
-        tokenToDevice.delete(token);
+        tokenHashToDevice.delete(tokenHash);
         revokedToken = true;
       }
     }
@@ -878,6 +1639,7 @@ export async function createParcelServer(options = {}) {
     deviceRegistry.delete(deviceId);
 
     if (closedSockets > 0 || revokedToken) {
+      saveDevices();
       broadcastPresence();
       return {
         ok: true,
@@ -936,6 +1698,18 @@ export async function createParcelServer(options = {}) {
     const message = JSON.stringify({ type, ...payload });
     for (const client of wss.clients) {
       if (client.readyState === WebSocket.OPEN) client.send(message);
+    }
+  }
+
+  function broadcastVisible(item, type, payload) {
+    if (!item?.recipient) {
+      broadcast(type, payload);
+      return;
+    }
+    const message = JSON.stringify({ type, ...payload });
+    for (const [client, conn] of connections.entries()) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      if (canDeviceSee(item, conn.id)) client.send(message);
     }
   }
 
@@ -1023,17 +1797,14 @@ export async function createParcelServer(options = {}) {
         reason: `Invalid PIN. ${attemptsLeft} ${attemptsLeft === 1 ? 'try' : 'tries'} left.`,
       };
     }
-    const previousToken = deviceTokenMap.get(conn.id);
-    if (previousToken) tokenToDevice.delete(previousToken);
-    const token = generateToken();
-    tokenToDevice.set(token, conn.id);
-    deviceTokenMap.set(conn.id, token);
+    const token = issueTokenForDevice(conn.id);
     conn.name = candidateName;
     conn.authenticated = true;
     conn.authAttempts = 0;
     conn.token = token;
     updateDeviceName(conn.id, candidateName);
     rememberDevice({ id: conn.id, name: candidateName, kind: conn.kind }, conn.joinedAt);
+    saveDevices();
     if (!quiet) {
       log(`  Device verified — ${candidateName} (${conn.kind})`);
     }
@@ -1087,6 +1858,7 @@ export async function createParcelServer(options = {}) {
         };
         updateDeviceName(previous.id, requestedName);
         rememberDevice(device, previous.joinedAt);
+        saveDevices();
         send(ws, 'rename:success', { device });
         broadcastPresence();
       } else if (message.type === 'hello') {
@@ -1098,7 +1870,9 @@ export async function createParcelServer(options = {}) {
         });
         const suppliedToken = typeof message.token === 'string' ? message.token : '';
         const tokenValid =
-          Boolean(suppliedToken) && tokenToDevice.get(suppliedToken) === device.id;
+          Boolean(suppliedToken) && lookupDeviceByToken(suppliedToken) === device.id;
+        const suppliedJoinToken =
+          typeof message.joinToken === 'string' ? message.joinToken : '';
 
         if (previous?.authenticated && previous.token) {
           const requestedName = cleanText(message.device?.name, 40);
@@ -1113,6 +1887,7 @@ export async function createParcelServer(options = {}) {
           };
           updateDeviceName(previous.id, nextName);
           rememberDevice(updatedDevice, previous.joinedAt);
+          saveDevices();
           send(ws, 'auth:success', { token: previous.token, device: updatedDevice });
           broadcastPresence();
         } else if (tokenValid) {
@@ -1133,6 +1908,26 @@ export async function createParcelServer(options = {}) {
           rememberDevice(resolvedDevice, joinedAt);
           send(ws, 'auth:success', { token: suppliedToken, device: resolvedDevice });
           broadcastPresence();
+        } else if (suppliedJoinToken && consumeJoinToken(suppliedJoinToken)) {
+          const joinedAt = previous?.joinedAt || new Date().toISOString();
+          const resolvedName = makeUniqueDeviceName(device.name, device.id);
+          const resolvedDevice = { ...device, name: resolvedName };
+          const token = issueTokenForDevice(resolvedDevice.id);
+          connections.set(ws, {
+            ...resolvedDevice,
+            joinedAt,
+            pin: previous?.pin || generatePin(),
+            authenticated: true,
+            authAttempts: 0,
+            token,
+          });
+          rememberDevice(resolvedDevice, joinedAt);
+          saveDevices();
+          if (!quiet) {
+            log(`  Device verified via QR link — ${resolvedDevice.name} (${resolvedDevice.kind})`);
+          }
+          send(ws, 'auth:success', { token, device: resolvedDevice, method: 'qr' });
+          broadcastPresence();
         } else {
           const nameConflict = !checkDeviceNameUnique(device.name, device.id);
           const resolvedName = nameConflict
@@ -1140,11 +1935,7 @@ export async function createParcelServer(options = {}) {
             : device.name;
           const resolvedDevice = { ...device, name: resolvedName };
           const pin = previous && !previous.authenticated ? previous.pin : generatePin();
-          if (!previous || previous.authenticated) {
-            if (!quiet) {
-              log(`  Device PIN — ${resolvedDevice.name || 'Unknown'} (${resolvedDevice.kind}): ${pin}`);
-            }
-          }
+          const isNewPending = !previous || previous.authenticated;
           const joinedAt = previous?.joinedAt || new Date().toISOString();
           connections.set(ws, {
             ...resolvedDevice,
@@ -1155,7 +1946,18 @@ export async function createParcelServer(options = {}) {
             token: null,
           });
           rememberDevice(resolvedDevice, joinedAt);
-          send(ws, 'auth:request', nameConflict ? { nameConflict: true, currentName: device.name } : {});
+          if (isNewPending) {
+            if (!quiet) {
+              log(`  Device PIN — ${resolvedDevice.name || 'Unknown'} (${resolvedDevice.kind}): ${pin}  [Press Y to approve · N to reject]`);
+            }
+            if (onPendingAuth) {
+              onPendingAuth({ id: resolvedDevice.id, name: resolvedDevice.name, kind: resolvedDevice.kind, pin });
+            }
+          }
+          send(ws, 'auth:request', {
+            ...(nameConflict ? { nameConflict: true, currentName: device.name } : {}),
+            ...(suppliedJoinToken ? { joinExpired: true } : {}),
+          });
           broadcastPresence();
         }
       } else if (message.type === 'ping') {
@@ -1199,6 +2001,37 @@ export async function createParcelServer(options = {}) {
   }, 30_000);
   heartbeat.unref?.();
 
+  async function sweepExpired() {
+    const nowMs = Date.now();
+    let filesChanged = false;
+    for (const meta of [...files.values()]) {
+      if (meta.expiresAt && Date.parse(meta.expiresAt) <= nowMs) {
+        removeFileRecord(meta, { grace: false, reason: 'expired' });
+        filesChanged = true;
+      }
+    }
+    if (filesChanged) await saveMeta();
+
+    let notesChanged = false;
+    for (const note of [...notes.values()]) {
+      if (note.expiresAt && Date.parse(note.expiresAt) <= nowMs) {
+        notes.delete(note.id);
+        broadcastVisible(note, 'note:removed', { id: note.id, reason: 'expired' });
+        notesChanged = true;
+      }
+    }
+    if (notesChanged) await saveNotes();
+
+    for (const [key, entry] of joinTokens.entries()) {
+      if (entry.expiresAt <= nowMs) joinTokens.delete(key);
+    }
+  }
+
+  const expiryTimer = setInterval(() => {
+    sweepExpired().catch(() => {});
+  }, 60_000);
+  expiryTimer.unref?.();
+
   /* -------------------------------- Lifecycle ----------------------------- */
 
   function listenOn(port) {
@@ -1239,6 +2072,10 @@ export async function createParcelServer(options = {}) {
     if (closed) return;
     closed = true;
     clearInterval(heartbeat);
+    clearInterval(expiryTimer);
+    for (const id of [...trashedFiles.keys()]) {
+      finalizeTrashedFile(id);
+    }
     for (const client of wss.clients) {
       try {
         client.terminate();
@@ -1254,6 +2091,8 @@ export async function createParcelServer(options = {}) {
       });
     }
     await saveChain.catch(() => {});
+    await saveNotesChain.catch(() => {});
+    await saveDevicesChain.catch(() => {});
   }
 
   return {
@@ -1261,10 +2100,17 @@ export async function createParcelServer(options = {}) {
     server,
     wss,
     files,
+    notes,
     listen,
     close,
     listDevices,
+    listPendingDevices,
+    approvePendingDevice,
+    rejectPendingDevice,
     revokeDevice,
+    createJoinToken,
+    createJoinUrl,
+    sweepExpired,
     isDeviceNameUnique: checkDeviceNameUnique,
     findDeviceByName,
     address: () => server.address(),
@@ -1306,9 +2152,12 @@ async function main() {
 
   const port = address.port;
   const joinUrl = parcel.resolveJoinUrl();
+  const oneTimeJoin = parcel.createJoinUrl();
+  const qrTargetUrl = oneTimeJoin?.url || joinUrl;
   const localUrl = `http://localhost:${port}`;
   const orange = (text) => `\x1b[38;2;217;87;43m${text}\x1b[0m`;
   const green = (text) => `\x1b[38;2;72;168;124m${text}\x1b[0m`;
+  const red = (text) => `\x1b[38;2;226;102;86m${text}\x1b[0m`;
   const dim = (text) => `\x1b[2m${text}\x1b[0m`;
   const bold = (text) => `\x1b[1m${text}\x1b[0m`;
 
@@ -1323,16 +2172,16 @@ async function main() {
     console.log(`  or open ${bold(localUrl)} on this laptop only.`);
   }
   console.log('');
-  if (joinUrl && process.stdout.isTTY) {
+  if (qrTargetUrl && process.stdout.isTTY) {
     try {
-      const qr = await QRCode.toString(joinUrl, {
+      const qr = await QRCode.toString(qrTargetUrl, {
         type: 'terminal',
         small: true,
         errorCorrectionLevel: 'L',
         margin: 1,
       });
       console.log(qr.replace(/^/gm, '  '));
-      console.log(`  ${dim('Scan with your phone camera to open Parcel.')}`);
+      console.log(`  ${dim('Scan with your phone camera to join instantly (one-time link, 15 min).')}`);
       console.log('');
     } catch {
       // The QR code is a convenience; the URL above is always shown.
@@ -1342,7 +2191,9 @@ async function main() {
     Boolean(process.stdin.isTTY && typeof process.stdin.setRawMode === 'function' && process.stdout.isTTY);
   console.log(`  ${dim('Both devices must be on the same Wi-Fi.')}`);
   if (hasInteractiveTty) {
-    console.log(`  ${dim('Press')} ${bold('D')} ${dim('to manage or revoke devices. Press')} ${bold('Ctrl+C')} ${dim('to stop.')}`);
+    console.log(
+      `  ${dim('Press')} ${bold('D')} ${dim('devices ·')} ${bold('Y/N')} ${dim('approve/reject pending ·')} ${bold('Ctrl+C')} ${dim('stop.')}`
+    );
   } else {
     console.log(`  ${dim('Keep this window open while sharing. Press Ctrl+C to stop.')}`);
   }
@@ -1386,6 +2237,24 @@ async function main() {
         await shutdown();
         return;
       }
+      if (k.name === 'y' || k.name === 'a') {
+        const result = parcel.approvePendingDevice();
+        if (result.ok) {
+          console.log(`  ${green('✓')} Approved ${result.device.name} (${result.device.kind})`);
+        } else {
+          console.log(`  ${dim('No pending devices waiting for approval.')}`);
+        }
+        return;
+      }
+      if (k.name === 'n') {
+        const result = parcel.rejectPendingDevice();
+        if (result.ok) {
+          console.log(`  ${red('✖')} Rejected ${result.name}`);
+        } else {
+          console.log(`  ${dim('No pending devices waiting for approval.')}`);
+        }
+        return;
+      }
       if (k.name === 'd' || k.name === 'm') {
         menuOpen = true;
         process.stdin.off('keypress', onIdleKeypress);
@@ -1394,6 +2263,8 @@ async function main() {
           result = await openDeviceManager({
             listDevices: () => parcel.listDevices(),
             revokeDevice: (id) => parcel.revokeDevice(id),
+            approveDevice: (id) => parcel.approvePendingDevice(id),
+            rejectDevice: (id) => parcel.rejectPendingDevice(id),
             onShutdown: () => shutdown(),
             input: process.stdin,
             output: process.stdout,

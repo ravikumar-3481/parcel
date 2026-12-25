@@ -178,17 +178,27 @@ export function renderDeviceManagerView({
     );
     lines.push(boxRow('', width));
     lines.push(boxRow(`${MUTED}Choose an action:${RESET}`, width));
-    const options = [
-      { label: 'Revoke access & disconnect device', danger: true },
-      { label: 'Back to device list', danger: false },
-    ];
+    const isPending = targetDevice.online && !targetDevice.authenticated;
+    const options = isPending
+      ? [
+          { label: 'Approve device now', kind: 'approve' },
+          { label: 'Reject & disconnect device', kind: 'reject' },
+          { label: 'Back to device list', kind: 'back' },
+        ]
+      : [
+          { label: 'Revoke access & disconnect device', kind: 'revoke' },
+          { label: 'Back to device list', kind: 'back' },
+        ];
     options.forEach((opt, idx) => {
       const active = idx === actionIndex;
-      const pointer = active ? `${opt.danger ? RED : ORANGE}❯${RESET}` : ' ';
+      const danger = opt.kind === 'revoke' || opt.kind === 'reject';
+      const approve = opt.kind === 'approve';
+      const pointerColor = approve ? GREEN : danger ? RED : ORANGE;
+      const pointer = active ? `${pointerColor}❯${RESET}` : ' ';
       const text = active
-        ? `${BOLD}${opt.danger ? RED : CREAM}${opt.label}${RESET}`
-        : `${opt.danger ? MUTED : CREAM}${opt.label}${RESET}`;
-      const bg = active ? (opt.danger ? RED_BG : ORANGE_BG) : '';
+        ? `${BOLD}${approve ? GREEN : danger ? RED : CREAM}${opt.label}${RESET}`
+        : `${danger ? MUTED : CREAM}${opt.label}${RESET}`;
+      const bg = active ? (danger ? RED_BG : ORANGE_BG) : '';
       lines.push(boxRow(`${pointer}  ${text}`, width, bg));
     });
   } else if (mode === 'confirm' && targetDevice) {
@@ -265,6 +275,8 @@ export function renderDeviceManagerView({
 export function openDeviceManager({
   listDevices,
   revokeDevice,
+  approveDevice,
+  rejectDevice,
   onShutdown,
   input = process.stdin,
   output = process.stdout,
@@ -414,19 +426,48 @@ export function openDeviceManager({
           }
         }
       } else if (mode === 'action') {
+        const isPending = Boolean(targetDevice && targetDevice.online && !targetDevice.authenticated);
+        const optionCount = isPending ? 3 : 2;
         if (k.name === 'escape' || k.name === 'q' || k.name === 'left' || k.name === 'b') {
           mode = 'list';
           targetDevice = null;
           render();
           return;
         }
-        if (k.name === 'up' || k.name === 'k' || k.name === 'down' || k.name === 'j') {
-          actionIndex = actionIndex === 0 ? 1 : 0;
+        if (k.name === 'up' || k.name === 'k') {
+          actionIndex = (actionIndex - 1 + optionCount) % optionCount;
+          render();
+          return;
+        }
+        if (k.name === 'down' || k.name === 'j') {
+          actionIndex = (actionIndex + 1) % optionCount;
           render();
           return;
         }
         if (k.name === 'return' || k.name === 'enter') {
-          if (actionIndex === 0) {
+          if (isPending) {
+            if (actionIndex === 0 && typeof approveDevice === 'function') {
+              const res = approveDevice(targetDevice.id);
+              statusMessage = res?.ok ? `Approved ${res.device.name}` : 'Device is no longer pending.';
+              statusTone = res?.ok ? 'success' : 'error';
+              targetDevice = null;
+              mode = 'list';
+              syncDevices();
+              render();
+            } else if (actionIndex === 1 && typeof rejectDevice === 'function') {
+              const res = rejectDevice(targetDevice.id);
+              statusMessage = res?.ok ? `Rejected ${res.name}` : 'Device is no longer pending.';
+              statusTone = res?.ok ? 'success' : 'error';
+              targetDevice = null;
+              mode = 'list';
+              syncDevices();
+              render();
+            } else {
+              mode = 'list';
+              targetDevice = null;
+              render();
+            }
+          } else if (actionIndex === 0) {
             confirmIndex = 1; // Default to Cancel for safety.
             mode = 'confirm';
             render();

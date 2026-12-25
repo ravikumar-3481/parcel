@@ -176,6 +176,15 @@
             />
             <div class="dropzone-topline">
               <span class="mono-tag mono-tag-light">New parcel</span>
+              <div class="dropzone-target" id="targetWrap">
+                <label class="target-label" for="targetSelect">
+                  <i class="ph ph-paper-plane-tilt" aria-hidden="true"></i>
+                  <span class="sr-only">Send to</span>
+                </label>
+                <select id="targetSelect" class="target-select" aria-label="Send files and notes to">
+                  <option value="">Everyone</option>
+                </select>
+              </div>
               <span class="barcode" aria-hidden="true"></span>
             </div>
             <div class="dropzone-main">
@@ -200,6 +209,29 @@
               <span class="tray-note" id="trayNote">Keep this page open while files fly over.</span>
             </div>
             <div class="upload-list" id="uploadList"></div>
+          </section>
+
+          <section class="notes-card" id="notesCard" aria-labelledby="notesTitle">
+            <div class="notes-head">
+              <div class="notes-title-wrap">
+                <h2 id="notesTitle">Notes &amp; links</h2>
+                <span class="count-badge" id="notesCount" aria-label="Total notes">0</span>
+              </div>
+              <button type="button" class="text-btn" id="clearNotesBtn" hidden>Clear notes</button>
+            </div>
+            <form class="notes-form" id="notesForm" novalidate>
+              <textarea
+                id="noteInput"
+                rows="2"
+                maxlength="16000"
+                placeholder="Paste a link, code, or quick note… (Ctrl+Enter to send)"
+                aria-label="Share a note or link"
+              ></textarea>
+              <button type="submit" class="btn btn-ink btn-sm" id="noteSendBtn">
+                <i class="ph ph-paper-plane-right" aria-hidden="true"></i> Send
+              </button>
+            </form>
+            <div class="notes-list" id="notesList" aria-live="polite"></div>
           </section>
 
           <section class="shelf" aria-labelledby="shelfTitle">
@@ -240,6 +272,40 @@
               <button type="button" class="filter-chip" data-filter="other" aria-pressed="false">
                 Other <span data-count="other">0</span>
               </button>
+              <label class="sort-wrap" for="sortSelect">
+                <i class="ph ph-arrows-down-up" aria-hidden="true"></i>
+                <select id="sortSelect" class="sort-select" aria-label="Sort files">
+                  <option value="newest">Newest</option>
+                  <option value="largest">Largest</option>
+                  <option value="name">Name</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="shelf-toolbar" id="shelfToolbar" hidden>
+              <div class="shelf-toolbar-left">
+                <button type="button" class="btn btn-ghost btn-sm" id="selectToggleBtn">
+                  <i class="ph ph-check-square" aria-hidden="true"></i>
+                  <span id="selectToggleLabel">Select</span>
+                </button>
+                <button type="button" class="btn btn-ghost btn-sm" id="selectAllBtn" hidden>
+                  Select all
+                </button>
+                <span class="selection-summary" id="selectionSummary" hidden>0 selected</span>
+              </div>
+              <div class="shelf-toolbar-right">
+                <a class="btn btn-ghost btn-sm" id="downloadZipBtn" href="/api/files/archive" download hidden>
+                  <i class="ph ph-file-zip" aria-hidden="true"></i>
+                  <span id="downloadZipLabel">Download ZIP</span>
+                </a>
+                <button type="button" class="btn btn-ghost btn-sm btn-danger-ghost" id="bulkDeleteBtn" hidden>
+                  <i class="ph ph-trash" aria-hidden="true"></i>
+                  <span id="bulkDeleteLabel">Delete</span>
+                </button>
+                <button type="button" class="btn btn-ghost btn-sm btn-danger-ghost" id="clearShelfBtn" hidden>
+                  <i class="ph ph-broom" aria-hidden="true"></i> Clear shelf
+                </button>
+              </div>
             </div>
 
             <div class="file-area" id="fileArea" aria-live="polite"></div>
@@ -279,6 +345,10 @@
                 <i class="ph ph-copy" aria-hidden="true"></i><span id="copyUrlLabel">Copy</span>
               </button>
             </div>
+
+            <button type="button" class="join-invite-btn" id="joinInviteBtn" hidden>
+              <i class="ph ph-qr-code" aria-hidden="true"></i> Generate instant one-time QR
+            </button>
 
             <ol class="join-steps">
               <li><span>01</span><p>Put both devices on the same Wi-Fi.</p></li>
@@ -386,6 +456,13 @@
             <h2 id="previewTitle">File</h2>
           </div>
           <div class="preview-actions">
+            <span class="preview-counter" id="previewCounter" hidden></span>
+            <button type="button" class="icon-btn icon-btn-on-dark" id="previewPrev" aria-label="Previous file" title="Previous (←)" hidden>
+              <i class="ph ph-caret-left" aria-hidden="true"></i>
+            </button>
+            <button type="button" class="icon-btn icon-btn-on-dark" id="previewNext" aria-label="Next file" title="Next (→)" hidden>
+              <i class="ph ph-caret-right" aria-hidden="true"></i>
+            </button>
             <a class="btn btn-cream btn-sm" id="previewDownload" href="#" download>
               <i class="ph ph-download-simple" aria-hidden="true"></i> Download
             </a>

@@ -138,6 +138,25 @@ body.is-dragging .drag-veil-card {
   -webkit-line-clamp: 2;
 }
 
+.toast-action {
+  flex: none;
+  margin-left: 4px;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(247, 243, 234, 0.16);
+  color: var(--cream);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.toast-action:hover {
+  background: var(--accent);
+  color: var(--ink);
+}
+
 /* --------------------------------------------------------------------------
    Dialogs (rename + confirm share the same shell)
    -------------------------------------------------------------------------- */
@@ -340,6 +359,13 @@ body.is-dragging .drag-veil-card {
   align-items: center;
   flex: none;
   gap: 8px;
+}
+
+.preview-counter {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: rgba(247, 243, 234, 0.65);
+  margin-right: 2px;
 }
 
 .preview-body {
