@@ -13,7 +13,15 @@ import multer from 'multer';
 import QRCode from 'qrcode';
 import { WebSocketServer, WebSocket } from 'ws';
 
+import { openDashboard } from './cli/dashboard.js';
 import { openDeviceManager } from './cli/devices.js';
+import {
+  DEFAULT_TERMINAL_CONFIG,
+  loadTerminalConfig,
+  normalizePermissions,
+  normalizeTerminalConfig,
+  saveTerminalConfig,
+} from './lib/config-store.js';
 import { hashToken, loadPersistedDevices, savePersistedDevices } from './lib/devices-store.js';
 import { streamZipToWritable } from './lib/zip.js';
 
@@ -263,11 +271,16 @@ export async function createParcelServer(options = {}) {
   const metaFile = path.join(dataDir, 'files.json');
   const notesFile = path.join(dataDir, 'notes.json');
   const devicesFile = path.join(dataDir, 'devices.json');
+  const configDir = path.resolve(
+    options.configDir ||
+      (options.dataDir ? path.join(dataDir, 'device') : path.join(ROOT_DIR, 'device'))
+  );
+  const configFile = path.join(configDir, 'config.json');
   const publicDir = path.resolve(options.publicDir || path.join(ROOT_DIR, 'public'));
   const initialPort =
     options.port !== undefined ? Number(options.port) : Number(process.env.PORT) || 3000;
   const host = options.host || process.env.HOST || '0.0.0.0';
-  const maxFileSize =
+  let maxFileSize =
     options.maxFileSize !== undefined
       ? Number(options.maxFileSize)
       : parseMaxFileSize(process.env.MAX_FILE_SIZE_MB);
@@ -275,10 +288,10 @@ export async function createParcelServer(options = {}) {
     options.diskBufferBytes !== undefined
       ? Number(options.diskBufferBytes)
       : DEFAULT_DISK_BUFFER_BYTES;
-  const fileTtlHours = parseTtlHours(
+  let fileTtlHours = parseTtlHours(
     options.fileTtlHours !== undefined ? options.fileTtlHours : process.env.FILE_TTL_HOURS
   );
-  const fileTtlMs = fileTtlHours > 0 ? Math.round(fileTtlHours * 60 * 60 * 1000) : 0;
+  let fileTtlMs = fileTtlHours > 0 ? Math.round(fileTtlHours * 60 * 60 * 1000) : 0;
   const deleteGraceMs =
     options.deleteGraceMs !== undefined ? Number(options.deleteGraceMs) : DELETE_GRACE_MS;
   const chunkSize =
@@ -291,8 +304,70 @@ export async function createParcelServer(options = {}) {
   const quiet = options.quiet === true;
   const log = typeof options.log === 'function' ? options.log : (message) => console.log(message);
   const onPendingAuth = typeof options.onPendingAuth === 'function' ? options.onPendingAuth : null;
+  const onDeviceApproved = typeof options.onDeviceApproved === 'function' ? options.onDeviceApproved : null;
   const storageStatsProvider =
     typeof options.storageInfo === 'function' ? options.storageInfo : null;
+
+  await fsp.mkdir(configDir, { recursive: true });
+  let terminalConfig = await loadTerminalConfig(configFile, {
+    fileTtlHours,
+    maxFileSizeMb: Math.max(1, Math.round(maxFileSize / (1024 * 1024))),
+  });
+  if (options.fileTtlHours === undefined && process.env.FILE_TTL_HOURS === undefined) {
+    fileTtlHours = parseTtlHours(terminalConfig.fileTtlHours);
+    fileTtlMs = fileTtlHours > 0 ? Math.round(fileTtlHours * 60 * 60 * 1000) : 0;
+  }
+  if (options.maxFileSize === undefined && process.env.MAX_FILE_SIZE_MB === undefined) {
+    maxFileSize = Math.max(1, terminalConfig.maxFileSizeMb) * 1024 * 1024;
+  }
+
+  function hasPermission(key) {
+    return terminalConfig?.permissions?.[key] !== false;
+  }
+
+  function countOnlineAuthenticatedDevices(excludeId = null) {
+    const ids = new Set();
+    for (const conn of connections.values()) {
+      if (conn.authenticated && (!excludeId || conn.id !== excludeId)) {
+        ids.add(conn.id);
+      }
+    }
+    return ids.size;
+  }
+
+  function isDeviceLimitReached(deviceId = null) {
+    const limit = Number(terminalConfig.maxDevices) || 0;
+    if (limit <= 0) return false;
+    return countOnlineAuthenticatedDevices(deviceId) >= limit;
+  }
+
+  async function updateConfig(patch = {}) {
+    const merged = {
+      ...terminalConfig,
+      ...patch,
+      permissions: patch.permissions
+        ? normalizePermissions({ ...terminalConfig.permissions, ...patch.permissions })
+        : terminalConfig.permissions,
+    };
+    terminalConfig = await saveTerminalConfig(configFile, merged);
+    fileTtlHours = parseTtlHours(terminalConfig.fileTtlHours);
+    fileTtlMs = fileTtlHours > 0 ? Math.round(fileTtlHours * 60 * 60 * 1000) : 0;
+    if (options.maxFileSize === undefined) {
+      maxFileSize = Math.max(1, terminalConfig.maxFileSizeMb) * 1024 * 1024;
+    }
+    return { ...terminalConfig, permissions: { ...terminalConfig.permissions } };
+  }
+
+  async function resetConfig() {
+    terminalConfig = await saveTerminalConfig(configFile, DEFAULT_TERMINAL_CONFIG);
+    fileTtlHours = parseTtlHours(terminalConfig.fileTtlHours);
+    fileTtlMs = fileTtlHours > 0 ? Math.round(fileTtlHours * 60 * 60 * 1000) : 0;
+    return { ...terminalConfig, permissions: { ...terminalConfig.permissions } };
+  }
+
+  function getConfig() {
+    return normalizeTerminalConfig(terminalConfig);
+  }
 
   await fsp.mkdir(filesDir, { recursive: true });
   await fsp.rm(tmpDir, { recursive: true, force: true });
@@ -449,6 +524,7 @@ export async function createParcelServer(options = {}) {
   }
 
   function resolveRecipient(targetDeviceId) {
+    if (!hasPermission('allowPrivateDrops')) return null;
     if (typeof targetDeviceId !== 'string' || !DEVICE_ID_RE.test(targetDeviceId)) return null;
     const entry = deviceRegistry.get(targetDeviceId);
     if (entry) return { id: entry.id, name: entry.name, kind: entry.kind };
@@ -648,6 +724,9 @@ export async function createParcelServer(options = {}) {
   const tokenHashToDevice = new Map();
   /** @type {Map<string, string>} - deviceId -> tokenHash */
   const deviceTokenHashMap = new Map();
+  /** @type {Set<string>} - temporarily paused (offline) device IDs */
+  const pausedDevices = new Set();
+  let serverOnline = true;
   const MAX_AUTH_ATTEMPTS = 5;
 
   function parseCookies(header) {
@@ -717,6 +796,14 @@ export async function createParcelServer(options = {}) {
   }
 
   function requireAuth(req, res, next) {
+    if (!serverOnline) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(503).json({
+        error: 'Parcel is temporarily offline (paused by host).',
+        code: 'SERVER_OFFLINE',
+      });
+      return;
+    }
     const token = extractAuthToken(req);
     const deviceId = lookupDeviceByToken(token);
     if (!deviceId) {
@@ -724,6 +811,14 @@ export async function createParcelServer(options = {}) {
       res.status(401).json({
         error: 'Authentication required. Verify this device first.',
         code: 'AUTH_REQUIRED',
+      });
+      return;
+    }
+    if (pausedDevices.has(deviceId)) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(403).json({
+        error: 'This device is temporarily paused (offline) by the host.',
+        code: 'DEVICE_OFFLINE',
       });
       return;
     }
@@ -812,11 +907,15 @@ export async function createParcelServer(options = {}) {
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         name: 'Parcel',
+        hostName: terminalConfig.hostName,
         port,
+        online: serverOnline,
         joinUrl,
         localUrl: `http://localhost:${port}`,
         qrDataUrl: await qrFor(joinUrl),
         maxFileSize,
+        maxDevices: terminalConfig.maxDevices,
+        permissions: { ...terminalConfig.permissions },
         chunkSize,
         fileTtlHours,
         deleteGraceMs,
@@ -861,6 +960,10 @@ export async function createParcelServer(options = {}) {
   });
 
   app.post('/api/notes', requireAuth, express.json({ limit: '32kb' }), async (req, res) => {
+    if (!hasPermission('allowNotes')) {
+      res.status(403).json({ error: 'Notes sharing is disabled by the host.', code: 'PERMISSION_DENIED' });
+      return;
+    }
     const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
     const text = rawText.replace(/\r\n/g, '\n').trim();
     if (!text) {
@@ -919,6 +1022,10 @@ export async function createParcelServer(options = {}) {
   /* --------------------------- Resumable uploads -------------------------- */
 
   app.post('/api/uploads/init', requireAuth, express.json({ limit: '8kb' }), async (req, res) => {
+    if (!hasPermission('allowUploads')) {
+      res.status(403).json({ error: 'Uploads are disabled by the host.', code: 'PERMISSION_DENIED' });
+      return;
+    }
     const name = cleanFilename(req.body?.name);
     const size = Number(req.body?.size);
     if (!Number.isFinite(size) || size < 0) {
@@ -1100,6 +1207,10 @@ export async function createParcelServer(options = {}) {
 
   // Must be registered BEFORE /api/files/:id/*
   app.get('/api/files/archive', requireAuth, async (req, res) => {
+    if (!hasPermission('allowZipDownload') || !hasPermission('allowDownloads')) {
+      res.status(403).json({ error: 'ZIP downloads are disabled by the host.', code: 'PERMISSION_DENIED' });
+      return;
+    }
     const rawIds = typeof req.query.ids === 'string' ? req.query.ids.trim() : '';
     const requestedIds = rawIds
       ? new Set(rawIds.split(',').map((s) => s.trim()).filter(Boolean))
@@ -1147,6 +1258,10 @@ export async function createParcelServer(options = {}) {
   });
 
   app.post('/api/files/bulk-delete', requireAuth, express.json({ limit: '32kb' }), async (req, res) => {
+    if (!hasPermission('allowDeletes')) {
+      res.status(403).json({ error: 'Deleting files is disabled by the host.', code: 'PERMISSION_DENIED' });
+      return;
+    }
     const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
     const grace = Boolean(req.body?.grace);
     const removed = [];
@@ -1161,6 +1276,10 @@ export async function createParcelServer(options = {}) {
   });
 
   app.post('/api/files/clear', requireAuth, express.json({ limit: '4kb' }), async (req, res) => {
+    if (!hasPermission('allowDeletes')) {
+      res.status(403).json({ error: 'Clearing files is disabled by the host.', code: 'PERMISSION_DENIED' });
+      return;
+    }
     const grace = Boolean(req.body?.grace);
     const visible = sortedFiles(req.deviceId);
     const removed = [];
@@ -1186,6 +1305,10 @@ export async function createParcelServer(options = {}) {
   });
 
   app.post('/api/files', requireAuth, async (req, res) => {
+    if (!hasPermission('allowUploads')) {
+      res.status(403).json({ error: 'Uploads are disabled by the host.', code: 'PERMISSION_DENIED' });
+      return;
+    }
     const declaredLength = Number(req.headers['content-length']) || 0;
     const precheck = await checkDiskSpace(declaredLength);
     if (!precheck.ok) {
@@ -1283,6 +1406,10 @@ export async function createParcelServer(options = {}) {
   });
 
   app.get('/api/files/:id/download', requireAuth, (req, res, next) => {
+    if (!hasPermission('allowDownloads')) {
+      res.status(403).json({ error: 'Downloads are disabled by the host.', code: 'PERMISSION_DENIED' });
+      return;
+    }
     const meta = files.get(req.params.id);
     if (!meta || !canDeviceSee(meta, req.deviceId)) {
       res.status(404).json({ error: 'That file is no longer here.' });
@@ -1319,6 +1446,10 @@ export async function createParcelServer(options = {}) {
   });
 
   app.get('/api/files/:id/raw', requireAuth, (req, res, next) => {
+    if (!hasPermission('allowDownloads')) {
+      res.status(403).json({ error: 'Previews and downloads are disabled by the host.', code: 'PERMISSION_DENIED' });
+      return;
+    }
     const meta = files.get(req.params.id);
     if (!meta || !canDeviceSee(meta, req.deviceId)) {
       res.status(404).json({ error: 'That file is no longer here.' });
@@ -1360,6 +1491,10 @@ export async function createParcelServer(options = {}) {
   });
 
   app.delete('/api/files/:id', requireAuth, async (req, res, next) => {
+    if (!hasPermission('allowDeletes')) {
+      res.status(403).json({ error: 'Deleting files is disabled by the host.', code: 'PERMISSION_DENIED' });
+      return;
+    }
     const meta = files.get(req.params.id);
     if (!meta || !canDeviceSee(meta, req.deviceId)) {
       res.status(404).json({ error: 'That file is no longer here.' });
@@ -1468,7 +1603,9 @@ export async function createParcelServer(options = {}) {
         name: entry.name,
         kind: entry.kind,
         online: false,
+        paused: pausedDevices.has(id),
         authenticated: false,
+        pin: null,
         socketCount: 0,
         hasToken,
         joinedAt: entry.joinedAt,
@@ -1482,7 +1619,9 @@ export async function createParcelServer(options = {}) {
         name: conn.name,
         kind: conn.kind,
         online: false,
+        paused: pausedDevices.has(conn.id),
         authenticated: false,
+        pin: null,
         socketCount: 0,
         hasToken: deviceTokenHashMap.has(conn.id),
         joinedAt: conn.joinedAt,
@@ -1491,9 +1630,11 @@ export async function createParcelServer(options = {}) {
       current.name = conn.name;
       current.kind = conn.kind;
       current.online = true;
+      current.paused = pausedDevices.has(conn.id);
       current.authenticated = current.authenticated || Boolean(conn.authenticated);
-      current.socketCount += 1;
       current.hasToken = current.hasToken || deviceTokenHashMap.has(conn.id);
+      current.pin = current.authenticated || current.hasToken ? null : (conn.pin || current.pin);
+      current.socketCount += 1;
       byId.set(conn.id, current);
     }
 
@@ -1502,16 +1643,94 @@ export async function createParcelServer(options = {}) {
       .filter((entry) => entry.online || entry.hasToken)
       .sort((a, b) => {
         if (a.online !== b.online) return a.online ? -1 : 1;
+        if (a.paused !== b.paused) return a.paused ? 1 : -1;
         if (a.authenticated !== b.authenticated) return a.authenticated ? -1 : 1;
         return String(a.joinedAt).localeCompare(String(b.joinedAt));
       });
   }
 
+  function setServerOnline(nextOnline) {
+    const target = Boolean(nextOnline);
+    if (serverOnline === target) {
+      return { ok: true, online: serverOnline, changed: false, disconnected: 0 };
+    }
+    serverOnline = target;
+    let disconnected = 0;
+    if (!serverOnline) {
+      for (const [ws] of [...connections.entries()]) {
+        connections.delete(ws);
+        disconnected += 1;
+        try {
+          if (ws.readyState === WebSocket.OPEN) {
+            send(ws, 'server:offline', {
+              reason: 'Host switched Parcel offline temporarily.',
+            });
+            ws.close(4004, 'Server paused');
+          } else {
+            ws.terminate();
+          }
+        } catch {
+          // Ignore sockets already closed.
+        }
+      }
+      if (!quiet) log('  Server switched OFFLINE (paused — terminal stays open)');
+    } else {
+      if (!quiet) log('  Server switched ONLINE (accepting connections)');
+    }
+    return { ok: true, online: serverOnline, changed: true, disconnected };
+  }
+
+  function setDeviceOffline(deviceId, offline = true) {
+    if (typeof deviceId !== 'string' || !deviceId) {
+      return { ok: false, reason: 'Invalid device ID.' };
+    }
+    const known = deviceRegistry.get(deviceId);
+    const hasLive = [...connections.values()].some((c) => c.id === deviceId);
+    if (!known && !hasLive && !deviceTokenHashMap.has(deviceId)) {
+      return { ok: false, reason: 'Device not found.' };
+    }
+    let name = known?.name || deviceId;
+    if (offline) {
+      pausedDevices.add(deviceId);
+      let closedSockets = 0;
+      for (const [ws, conn] of [...connections.entries()]) {
+        if (conn.id !== deviceId) continue;
+        name = conn.name || name;
+        connections.delete(ws);
+        closedSockets += 1;
+        try {
+          if (ws.readyState === WebSocket.OPEN) {
+            send(ws, 'device:paused', {
+              reason: 'Host temporarily set this device offline.',
+            });
+            ws.close(4005, 'Device paused');
+          } else {
+            ws.terminate();
+          }
+        } catch {
+          // Ignore already closed.
+        }
+      }
+      broadcastPresence();
+      if (!quiet) log(`  Device set OFFLINE — ${name}`);
+      return { ok: true, id: deviceId, name, paused: true, closedSockets };
+    }
+    pausedDevices.delete(deviceId);
+    if (!quiet) log(`  Device set ONLINE — ${name}`);
+    return { ok: true, id: deviceId, name, paused: false, closedSockets: 0 };
+  }
+
   function listPendingDevices() {
-    const pending = [];
+    const authedIds = new Set();
     for (const conn of connections.values()) {
-      if (!conn.authenticated) {
-        pending.push({
+      if (conn.authenticated || deviceTokenHashMap.has(conn.id)) authedIds.add(conn.id);
+    }
+    const byId = new Map();
+    for (const conn of connections.values()) {
+      if (conn.authenticated || authedIds.has(conn.id) || pausedDevices.has(conn.id)) continue;
+      const existing = byId.get(conn.id);
+      if (!existing || String(conn.joinedAt).localeCompare(String(existing.joinedAt)) >= 0) {
+        byId.set(conn.id, {
           id: conn.id,
           name: conn.name,
           kind: conn.kind,
@@ -1520,7 +1739,7 @@ export async function createParcelServer(options = {}) {
         });
       }
     }
-    return pending.sort((a, b) => String(b.joinedAt).localeCompare(String(a.joinedAt)));
+    return [...byId.values()].sort((a, b) => String(b.joinedAt).localeCompare(String(a.joinedAt)));
   }
 
   function approvePendingDevice(deviceId = null) {
@@ -1537,22 +1756,31 @@ export async function createParcelServer(options = {}) {
     if (!targetWs || !targetConn) {
       return { ok: false, reason: 'No pending device to approve.' };
     }
+    if (isDeviceLimitReached(targetConn.id)) {
+      return { ok: false, reason: `Device limit reached (${terminalConfig.maxDevices} max).` };
+    }
     const token = issueTokenForDevice(targetConn.id);
     const candidateName = checkDeviceNameUnique(targetConn.name, targetConn.id)
       ? targetConn.name
       : makeUniqueDeviceName(targetConn.name, targetConn.id);
-    targetConn.name = candidateName;
-    targetConn.authenticated = true;
-    targetConn.authAttempts = 0;
-    targetConn.token = token;
-    updateDeviceName(targetConn.id, candidateName);
     rememberDevice({ id: targetConn.id, name: candidateName, kind: targetConn.kind }, targetConn.joinedAt);
+    // Authenticate ALL open sockets belonging to this device so no stale pending entry remains.
+    for (const [sock, conn] of connections.entries()) {
+      if (conn.id !== targetConn.id) continue;
+      conn.name = candidateName;
+      conn.authenticated = true;
+      conn.authAttempts = 0;
+      conn.token = token;
+      send(sock, 'auth:success', {
+        token,
+        device: { id: targetConn.id, name: candidateName, kind: targetConn.kind },
+        method: 'host-approve',
+      });
+    }
     saveDevices();
-    send(targetWs, 'auth:success', {
-      token,
-      device: { id: targetConn.id, name: candidateName, kind: targetConn.kind },
-      method: 'host-approve',
-    });
+    if (onDeviceApproved) {
+      onDeviceApproved({ id: targetConn.id, name: candidateName, kind: targetConn.kind });
+    }
     broadcastPresence();
     return {
       ok: true,
@@ -1637,6 +1865,7 @@ export async function createParcelServer(options = {}) {
     }
 
     deviceRegistry.delete(deviceId);
+    pausedDevices.delete(deviceId);
 
     if (closedSockets > 0 || revokedToken) {
       saveDevices();
@@ -1797,25 +2026,48 @@ export async function createParcelServer(options = {}) {
         reason: `Invalid PIN. ${attemptsLeft} ${attemptsLeft === 1 ? 'try' : 'tries'} left.`,
       };
     }
+    if (isDeviceLimitReached(conn.id)) {
+      return {
+        ok: false,
+        close: false,
+        field: 'pin',
+        code: 'DEVICE_LIMIT_REACHED',
+        reason: `Device limit reached (${terminalConfig.maxDevices} max).`,
+      };
+    }
     const token = issueTokenForDevice(conn.id);
-    conn.name = candidateName;
-    conn.authenticated = true;
-    conn.authAttempts = 0;
-    conn.token = token;
-    updateDeviceName(conn.id, candidateName);
     rememberDevice({ id: conn.id, name: candidateName, kind: conn.kind }, conn.joinedAt);
+    for (const [sock, entry] of connections.entries()) {
+      if (entry.id !== conn.id) continue;
+      entry.name = candidateName;
+      entry.authenticated = true;
+      entry.authAttempts = 0;
+      entry.token = token;
+      send(sock, 'auth:success', {
+        token,
+        device: { id: conn.id, name: candidateName, kind: conn.kind },
+      });
+    }
     saveDevices();
+    if (onDeviceApproved) {
+      onDeviceApproved({ id: conn.id, name: candidateName, kind: conn.kind });
+    }
     if (!quiet) {
       log(`  Device verified — ${candidateName} (${conn.kind})`);
     }
-    send(ws, 'auth:success', {
-      token,
-      device: { id: conn.id, name: candidateName, kind: conn.kind },
-    });
     return { ok: true };
   }
 
   wss.on('connection', (ws) => {
+    if (!serverOnline) {
+      try {
+        ws.send(JSON.stringify({ type: 'server:offline', reason: 'Host switched Parcel offline temporarily.' }));
+        ws.close(4004, 'Server paused');
+      } catch {
+        ws.terminate();
+      }
+      return;
+    }
     ws.isAlive = true;
     ws.on('pong', () => {
       ws.isAlive = true;
@@ -1874,6 +2126,16 @@ export async function createParcelServer(options = {}) {
         const suppliedJoinToken =
           typeof message.joinToken === 'string' ? message.joinToken : '';
 
+        if (pausedDevices.has(device.id)) {
+          send(ws, 'device:paused', { reason: 'Host temporarily set this device offline.' });
+          try {
+            ws.close(4005, 'Device paused');
+          } catch {
+            ws.terminate();
+          }
+          return;
+        }
+
         if (previous?.authenticated && previous.token) {
           const requestedName = cleanText(message.device?.name, 40);
           const nextName =
@@ -1891,6 +2153,15 @@ export async function createParcelServer(options = {}) {
           send(ws, 'auth:success', { token: previous.token, device: updatedDevice });
           broadcastPresence();
         } else if (tokenValid) {
+          if (isDeviceLimitReached(device.id)) {
+            send(ws, 'auth:failed', {
+              code: 'DEVICE_LIMIT_REACHED',
+              reason: `Device limit reached (${terminalConfig.maxDevices} max).`,
+              attemptsLeft: 0,
+            });
+            try { ws.close(4006, 'Device limit reached'); } catch { ws.terminate(); }
+            return;
+          }
           const joinedAt = previous?.joinedAt || new Date().toISOString();
           const registeredName = deviceRegistry.get(device.id)?.name;
           const resolvedName = registeredName
@@ -1906,9 +2177,25 @@ export async function createParcelServer(options = {}) {
             token: suppliedToken,
           });
           rememberDevice(resolvedDevice, joinedAt);
+          if (onDeviceApproved) {
+            onDeviceApproved({ id: resolvedDevice.id, name: resolvedDevice.name, kind: resolvedDevice.kind });
+          }
           send(ws, 'auth:success', { token: suppliedToken, device: resolvedDevice });
           broadcastPresence();
-        } else if (suppliedJoinToken && consumeJoinToken(suppliedJoinToken)) {
+        } else if (
+          terminalConfig.autoApproveQr &&
+          suppliedJoinToken &&
+          consumeJoinToken(suppliedJoinToken)
+        ) {
+          if (isDeviceLimitReached(device.id)) {
+            send(ws, 'auth:failed', {
+              code: 'DEVICE_LIMIT_REACHED',
+              reason: `Device limit reached (${terminalConfig.maxDevices} max).`,
+              attemptsLeft: 0,
+            });
+            try { ws.close(4006, 'Device limit reached'); } catch { ws.terminate(); }
+            return;
+          }
           const joinedAt = previous?.joinedAt || new Date().toISOString();
           const resolvedName = makeUniqueDeviceName(device.name, device.id);
           const resolvedDevice = { ...device, name: resolvedName };
@@ -1923,10 +2210,42 @@ export async function createParcelServer(options = {}) {
           });
           rememberDevice(resolvedDevice, joinedAt);
           saveDevices();
+          if (onDeviceApproved) {
+            onDeviceApproved({ id: resolvedDevice.id, name: resolvedDevice.name, kind: resolvedDevice.kind });
+          }
           if (!quiet) {
             log(`  Device verified via QR link — ${resolvedDevice.name} (${resolvedDevice.kind})`);
           }
           send(ws, 'auth:success', { token, device: resolvedDevice, method: 'qr' });
+          broadcastPresence();
+        } else if (!terminalConfig.requirePin) {
+          if (isDeviceLimitReached(device.id)) {
+            send(ws, 'auth:failed', {
+              code: 'DEVICE_LIMIT_REACHED',
+              reason: `Device limit reached (${terminalConfig.maxDevices} max).`,
+              attemptsLeft: 0,
+            });
+            try { ws.close(4006, 'Device limit reached'); } catch { ws.terminate(); }
+            return;
+          }
+          const joinedAt = previous?.joinedAt || new Date().toISOString();
+          const resolvedName = makeUniqueDeviceName(device.name, device.id);
+          const resolvedDevice = { ...device, name: resolvedName };
+          const token = issueTokenForDevice(resolvedDevice.id);
+          connections.set(ws, {
+            ...resolvedDevice,
+            joinedAt,
+            pin: previous?.pin || generatePin(),
+            authenticated: true,
+            authAttempts: 0,
+            token,
+          });
+          rememberDevice(resolvedDevice, joinedAt);
+          saveDevices();
+          if (onDeviceApproved) {
+            onDeviceApproved({ id: resolvedDevice.id, name: resolvedDevice.name, kind: resolvedDevice.kind });
+          }
+          send(ws, 'auth:success', { token, device: resolvedDevice, method: 'auto' });
           broadcastPresence();
         } else {
           const nameConflict = !checkDeviceNameUnique(device.name, device.id);
@@ -2095,19 +2414,81 @@ export async function createParcelServer(options = {}) {
     await saveDevicesChain.catch(() => {});
   }
 
+  async function addNoteFromHost(text, targetDeviceId = null) {
+    const clean = String(text ?? '').replace(/\r\n/g, '\n').trim().slice(0, MAX_NOTE_LENGTH);
+    if (!clean) return null;
+    const recipient = targetDeviceId ? resolveRecipient(targetDeviceId) : null;
+    const note = {
+      id: crypto.randomUUID(),
+      text: clean,
+      urls: extractNoteUrls(clean),
+      createdAt: new Date().toISOString(),
+      expiresAt: computeExpiresAt(),
+      sender: { id: 'host-terminal', name: terminalConfig.hostName || 'Host Terminal', kind: 'laptop' },
+      recipient,
+    };
+    notes.set(note.id, note);
+    await saveNotes();
+    const view = noteView(note);
+    broadcastVisible(note, 'note:added', { note: view });
+    if (!quiet) {
+      log(`  Note shared from ${note.sender.name}${recipient ? ` to ${recipient.name}` : ''} (${clean.length} chars)`);
+    }
+    return view;
+  }
+
+  async function deleteNoteById(id) {
+    const note = notes.get(id);
+    if (!note) return false;
+    notes.delete(id);
+    await saveNotes();
+    broadcastVisible(note, 'note:removed', { id: note.id });
+    return true;
+  }
+
+  async function deleteFileById(id) {
+    const meta = files.get(id);
+    if (!meta) return false;
+    removeFileRecord(meta, { grace: false });
+    await saveMeta();
+    return true;
+  }
+
+  async function clearAllFiles() {
+    const all = [...files.values()];
+    for (const meta of all) removeFileRecord(meta, { grace: false });
+    if (all.length > 0) await saveMeta();
+    return all.length;
+  }
+
   return {
     app,
     server,
     wss,
     files,
     notes,
+    fileTtlHours,
+    configPath: configFile,
+    getConfig,
+    updateConfig,
+    resetConfig,
     listen,
     close,
     listDevices,
     listPendingDevices,
+    listFiles: () => sortedFiles(null).map(fileView),
+    listNotes: () => sortedNotes(null).map(noteView),
+    addNoteFromHost,
+    deleteNoteById,
+    deleteFileById,
+    clearAllFiles,
+    getStorageInfo: storageInfo,
     approvePendingDevice,
     rejectPendingDevice,
     revokeDevice,
+    isServerOnline: () => serverOnline,
+    setServerOnline,
+    setDeviceOffline,
     createJoinToken,
     createJoinUrl,
     sweepExpired,
@@ -2125,17 +2506,55 @@ export async function createParcelServer(options = {}) {
 /* -------------------------------------------------------------------------- */
 
 async function main() {
+  const useClassicCli =
+    process.argv.includes('--classic') || process.env.PARCEL_CLASSIC_CLI === '1';
+  const hasInteractiveTty =
+    Boolean(process.stdin.isTTY && typeof process.stdin.setRawMode === 'function' && process.stdout.isTTY);
+  const useDashboard = hasInteractiveTty && !useClassicCli;
+
   let menuOpen = false;
   const pendingLogs = [];
+  const logHistory = [];
+  const activityHistory = new Array(32).fill(0);
+  let activityBucket = 0;
+
+  const pushLog = (message) => {
+    const clean = String(message ?? '').trim();
+    if (!clean) return;
+    const now = new Date();
+    const time = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+    logHistory.push({ time, message: clean });
+    if (logHistory.length > 200) logHistory.shift();
+    activityBucket += 1;
+  };
+
+  const activityTimer = setInterval(() => {
+    activityHistory.push(activityBucket);
+    if (activityHistory.length > 40) activityHistory.shift();
+    activityBucket = 0;
+  }, 3000);
+  activityTimer.unref?.();
+
   const log = (message) => {
-    if (menuOpen) {
-      pendingLogs.push(message);
+    pushLog(message);
+    if (useDashboard || menuOpen) {
+      if (menuOpen) pendingLogs.push(message);
       return;
     }
     console.log(message);
   };
 
-  const parcel = await createParcelServer({ log });
+  const onDeviceApproved = ({ name }) => {
+    const needle = String(name || '').toLowerCase();
+    for (let i = logHistory.length - 1; i >= 0; i -= 1) {
+      const msg = String(logHistory[i].message || '');
+      if (msg.startsWith('Device PIN —') && (!needle || msg.toLowerCase().includes(needle))) {
+        logHistory.splice(i, 1);
+      }
+    }
+  };
+
+  const parcel = await createParcelServer({ log, onDeviceApproved });
   let address;
   try {
     address = await parcel.listen();
@@ -2148,6 +2567,51 @@ async function main() {
       console.error(error);
     }
     process.exit(1);
+  }
+
+  let stopping = false;
+  let onIdleKeypress = null;
+
+  function cleanupTty() {
+    clearInterval(activityTimer);
+    if (!hasInteractiveTty) return;
+    if (onIdleKeypress) {
+      process.stdin.off('keypress', onIdleKeypress);
+      onIdleKeypress = null;
+    }
+    try {
+      process.stdin.setRawMode(false);
+    } catch {
+      // Ignore if terminal already detached.
+    }
+    process.stdin.pause();
+  }
+
+  async function shutdown() {
+    if (stopping) return;
+    stopping = true;
+    cleanupTty();
+    console.log('\n  Parcel stopped. Your files are still saved for next time.\n');
+    await parcel.close();
+    process.exit(0);
+  }
+
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+
+  if (useDashboard) {
+    pushLog(`Parcel listening on http://localhost:${address.port}`);
+    const lan = parcel.resolveJoinUrl();
+    if (lan) pushLog(`Wi-Fi join URL ready: ${lan}`);
+    await openDashboard({
+      parcel,
+      logs: logHistory,
+      activity: activityHistory,
+      onShutdown: () => shutdown(),
+      input: process.stdin,
+      output: process.stdout,
+    });
+    return;
   }
 
   const port = address.port;
@@ -2187,8 +2651,6 @@ async function main() {
       // The QR code is a convenience; the URL above is always shown.
     }
   }
-  const hasInteractiveTty =
-    Boolean(process.stdin.isTTY && typeof process.stdin.setRawMode === 'function' && process.stdout.isTTY);
   console.log(`  ${dim('Both devices must be on the same Wi-Fi.')}`);
   if (hasInteractiveTty) {
     console.log(
@@ -2198,32 +2660,6 @@ async function main() {
     console.log(`  ${dim('Keep this window open while sharing. Press Ctrl+C to stop.')}`);
   }
   console.log('');
-
-  let stopping = false;
-  let onIdleKeypress = null;
-
-  function cleanupTty() {
-    if (!hasInteractiveTty) return;
-    if (onIdleKeypress) {
-      process.stdin.off('keypress', onIdleKeypress);
-      onIdleKeypress = null;
-    }
-    try {
-      process.stdin.setRawMode(false);
-    } catch {
-      // Ignore if terminal already detached.
-    }
-    process.stdin.pause();
-  }
-
-  async function shutdown() {
-    if (stopping) return;
-    stopping = true;
-    cleanupTty();
-    console.log('\n  Parcel stopped. Your files are still saved for next time.\n');
-    await parcel.close();
-    process.exit(0);
-  }
 
   if (hasInteractiveTty) {
     readline.emitKeypressEvents(process.stdin);
@@ -2235,6 +2671,15 @@ async function main() {
       const k = key || {};
       if (k.ctrl && k.name === 'c') {
         await shutdown();
+        return;
+      }
+      if (k.name === 'o') {
+        const res = parcel.setServerOnline(!parcel.isServerOnline());
+        if (res.online) {
+          console.log(`  ${green('●')} Parcel is ONLINE — accepting connections`);
+        } else {
+          console.log(`  ${red('○')} Parcel is OFFLINE (${res.disconnected} disconnected) — press O to go back online`);
+        }
         return;
       }
       if (k.name === 'y' || k.name === 'a') {
@@ -2291,9 +2736,6 @@ async function main() {
 
     process.stdin.on('keypress', onIdleKeypress);
   }
-
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
 }
 
 const isDirectRun =

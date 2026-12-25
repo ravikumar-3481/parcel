@@ -176,6 +176,7 @@ const state = {
   accessToken: loadAccessToken(),
   httpSessionReady: false,
   revoked: false,
+  lastNetNotice: null,
 };
 
 let uploadsRunning = false;
@@ -388,7 +389,11 @@ async function handleAuthSuccess(token, device) {
     return;
   }
   hideAuthScreen();
-  if (!wasAuthenticated) {
+  const recoveredFromNotice = Boolean(state.lastNetNotice);
+  state.lastNetNotice = null;
+  if (recoveredFromNotice) {
+    toast('Parcel is back online', { iconName: 'check' });
+  } else if (!wasAuthenticated) {
     toast('Device verified', { iconName: 'check' });
   }
   state.joinToken = null;
@@ -449,6 +454,16 @@ function openDialog(dialog) {
 }
 
 function toast(message, { iconName = 'check', type = 'info', timeout = 3600, actionLabel = null, onAction = null } = {}) {
+  const normalized = String(message ?? '');
+  // Prevent duplicate identical toasts from stacking (e.g. reconnect loops when offline).
+  if (!actionLabel) {
+    for (const existing of els.toastStack.children) {
+      if (!existing.classList.contains('is-leaving') && existing.dataset.message === normalized) {
+        if (typeof existing._resetToastTimer === 'function') existing._resetToastTimer(timeout);
+        return;
+      }
+    }
+  }
   const actionBtn =
     actionLabel && typeof onAction === 'function'
       ? h(
@@ -462,9 +477,14 @@ function toast(message, { iconName = 'check', type = 'info', timeout = 3600, act
       : null;
   const el = h(
     'div',
-    { class: 'toast', dataset: { type }, role: type === 'error' ? 'alert' : 'status', title: 'Dismiss' },
+    {
+      class: 'toast',
+      dataset: { type, message: normalized },
+      role: type === 'error' ? 'alert' : 'status',
+      title: 'Dismiss',
+    },
     h('span', { class: 'toast-icon' }, icon(iconName)),
-    h('span', { class: 'toast-text', text: message }),
+    h('span', { class: 'toast-text', text: normalized }),
     actionBtn
   );
   els.toastStack.append(el);
@@ -475,6 +495,10 @@ function toast(message, { iconName = 'check', type = 'info', timeout = 3600, act
     window.clearTimeout(timer);
     el.classList.add('is-leaving');
     window.setTimeout(() => el.remove(), 260);
+  };
+  el._resetToastTimer = (nextTimeout = timeout) => {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(dismiss, nextTimeout);
   };
   if (actionBtn) {
     actionBtn.addEventListener('click', (event) => {
@@ -875,6 +899,26 @@ function connectSocket() {
       handleAuthFailed(message);
     } else if (message.type === 'auth:revoked') {
       handleRevoked(message.reason);
+    } else if (message.type === 'server:offline') {
+      setNetState('offline');
+      if (state.lastNetNotice !== 'server:offline') {
+        state.lastNetNotice = 'server:offline';
+        toast(message.reason || 'Host paused Parcel temporarily. Waiting to reconnect…', {
+          iconName: 'pause-circle',
+          type: 'info',
+          timeout: 5000,
+        });
+      }
+    } else if (message.type === 'device:paused') {
+      setNetState('offline');
+      if (state.lastNetNotice !== 'device:paused') {
+        state.lastNetNotice = 'device:paused';
+        toast(message.reason || 'This device was temporarily set offline by the host.', {
+          iconName: 'pause-circle',
+          type: 'error',
+          timeout: 5000,
+        });
+      }
     } else if (message.type === 'rename:success') {
       handleRenameSuccess(message.device);
     } else if (message.type === 'rename:failed') {

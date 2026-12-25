@@ -1,0 +1,17 @@
+{
+  "hostName": "Ravi's Laptop",
+  "maxDevices": 0,
+  "requirePin": true,
+  "autoApproveQr": true,
+  "fileTtlHours": 1,
+  "maxFileSizeMb": 5120,
+  "permissions": {
+    "allowUploads": true,
+    "allowDownloads": true,
+    "allowDeletes": true,
+    "allowNotes": true,
+    "allowPrivateDrops": true,
+    "allowZipDownload": true
+  },
+  "updatedAt": "2026-12-25T08:11:06.878Z"
+}
