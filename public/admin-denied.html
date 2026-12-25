@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f2ede3" />
+    <title>Access Denied — Parcel Admin</title>
+    <link rel="icon" type="image/svg+xml" href="/icons/favicon.svg" />
+    <link rel="stylesheet" href="/fonts.css" />
+    <link rel="stylesheet" href="/vendor/phosphor/regular.css" />
+    <link rel="stylesheet" href="/css/base.css" />
+    <style>
+      .denied-wrap {
+        min-height: 100dvh;
+        display: grid;
+        place-items: center;
+        padding: 24px;
+      }
+      .denied-card {
+        max-width: 460px;
+        width: 100%;
+        padding: 36px 32px;
+        border: 1px solid var(--line);
+        border-radius: 28px;
+        background: var(--surface);
+        box-shadow: var(--shadow-soft);
+        text-align: center;
+      }
+      .denied-icon {
+        display: inline-grid;
+        place-items: center;
+        width: 64px;
+        height: 64px;
+        margin-bottom: 18px;
+        border-radius: 20px;
+        background: var(--danger-soft);
+        color: var(--danger);
+        font-size: 30px;
+      }
+      .denied-code {
+        display: inline-block;
+        margin-bottom: 8px;
+        padding: 3px 10px;
+        border-radius: 999px;
+        background: var(--paper-deep);
+        color: var(--muted);
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.08em;
+      }
+      .denied-card h1 {
+        font-size: 1.7rem;
+        font-weight: 650;
+        letter-spacing: -0.03em;
+        margin-bottom: 10px;
+      }
+      .denied-card p {
+        color: var(--muted);
+        font-size: 14px;
+        line-height: 1.6;
+        margin-bottom: 22px;
+      }
+      .denied-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 11px 18px;
+        border-radius: 12px;
+        background: var(--ink);
+        color: var(--cream);
+        text-decoration: none;
+        font-size: 13.5px;
+        font-weight: 600;
+      }
+      .denied-btn:hover {
+        background: var(--accent);
+        color: var(--ink);
+      }
+    </style>
+  </head>
+  <body>
+    <main class="denied-wrap">
+      <section class="denied-card" role="alert">
+        <span class="denied-icon" aria-hidden="true"><i class="ph ph-shield-warning"></i></span>
+        <div><span class="denied-code">HTTP 403 · HOST ONLY</span></div>
+        <h1>Access Denied</h1>
+        <p>
+          The Parcel Admin Console can only be opened directly on the <strong>host computer</strong>
+          running Parcel (via <code>http://localhost</code>). Connected phones and other network
+          devices are not allowed to access host controls.
+        </p>
+        <a class="denied-btn" href="/">
+          <i class="ph ph-arrow-left" aria-hidden="true"></i> Back to Parcel
+        </a>
+      </section>
+    </main>
+  </body>
+</html>

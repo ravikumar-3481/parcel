@@ -1,0 +1,556 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#f2ede3" />
+    <title>Parcel Admin Console (Host Only)</title>
+    <link rel="icon" type="image/svg+xml" href="/icons/favicon.svg" />
+    <link rel="stylesheet" href="/fonts.css" />
+    <link rel="stylesheet" href="/vendor/phosphor/regular.css" />
+    <link rel="stylesheet" href="/vendor/phosphor/fill.css" />
+    <link rel="stylesheet" href="/css/base.css" />
+    <link rel="stylesheet" href="/css/components.css" />
+    <link rel="stylesheet" href="/css/overlays.css" />
+    <link rel="stylesheet" href="/css/admin.css" />
+  </head>
+  <body class="admin-body">
+    <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+
+    <div class="admin-shell">
+      <aside class="admin-sidebar" id="adminSidebar" aria-label="Admin navigation">
+        <div class="sidebar-head">
+          <a class="admin-brand" href="/">
+            <span class="brand-mark" aria-hidden="true"><i class="ph-fill ph-package"></i></span>
+            <div class="brand-meta">
+              <strong>Parcel Admin</strong>
+              <span id="sidebarHostName">Host Terminal</span>
+            </div>
+          </a>
+          <button type="button" class="icon-btn sidebar-close" id="sidebarCloseBtn" aria-label="Close navigation">
+            <i class="ph ph-x" aria-hidden="true"></i>
+          </button>
+        </div>
+
+        <span class="host-lock-pill">
+          <i class="ph-fill ph-lock-simple" aria-hidden="true"></i>
+          <span>Host device only</span>
+        </span>
+
+        <button type="button" class="cmd-trigger" id="cmdTriggerBtn" aria-label="Open command palette">
+          <i class="ph ph-magnifying-glass" aria-hidden="true"></i>
+          <span>Quick jump…</span>
+          <kbd>Ctrl K</kbd>
+        </button>
+
+        <nav class="admin-nav" id="adminNav">
+          <button type="button" class="nav-btn is-active" data-tab="overview">
+            <i class="ph ph-squares-four" aria-hidden="true"></i><span>Overview</span>
+          </button>
+          <button type="button" class="nav-btn" data-tab="approvals">
+            <i class="ph ph-shield-check" aria-hidden="true"></i><span>Approvals</span>
+            <span class="nav-badge is-alert" id="badgePending" hidden>0</span>
+          </button>
+          <button type="button" class="nav-btn" data-tab="devices">
+            <i class="ph ph-devices" aria-hidden="true"></i><span>Devices</span>
+            <span class="nav-badge" id="badgeDevices">0</span>
+          </button>
+          <button type="button" class="nav-btn" data-tab="files">
+            <i class="ph ph-files" aria-hidden="true"></i><span>Files</span>
+            <span class="nav-badge" id="badgeFiles">0</span>
+          </button>
+          <button type="button" class="nav-btn" data-tab="notes">
+            <i class="ph ph-note-pencil" aria-hidden="true"></i><span>Notes &amp; Links</span>
+            <span class="nav-badge" id="badgeNotes">0</span>
+          </button>
+          <button type="button" class="nav-btn" data-tab="logs">
+            <i class="ph ph-terminal-window" aria-hidden="true"></i><span>Logs</span>
+            <span class="nav-badge" id="badgeLogs">0</span>
+          </button>
+          <button type="button" class="nav-btn" data-tab="settings">
+            <i class="ph ph-sliders-horizontal" aria-hidden="true"></i><span>Settings</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-foot">
+          <div class="sidebar-mini-status">
+            <span class="status-dot is-live" id="sidebarStatusDot"></span>
+            <span id="sidebarMiniUrl">localhost:3000</span>
+          </div>
+          <a class="btn btn-ghost btn-sm sidebar-back" href="/">
+            <i class="ph ph-arrow-left" aria-hidden="true"></i> Open file shelf
+          </a>
+        </div>
+      </aside>
+
+      <div class="admin-main">
+        <header class="admin-topbar">
+          <div class="topbar-left">
+            <button type="button" class="icon-btn menu-toggle" id="menuToggleBtn" aria-label="Open menu" aria-expanded="false">
+              <i class="ph ph-list" aria-hidden="true"></i>
+            </button>
+            <div class="topbar-title">
+              <h1 id="pageTitle">Overview</h1>
+              <p class="admin-sub" id="pageSub">Live host control panel · accessible only on localhost</p>
+            </div>
+          </div>
+
+          <div class="topbar-actions">
+            <button type="button" class="icon-btn mobile-cmd-btn" id="mobileCmdBtn" aria-label="Command palette" title="Commands (Ctrl+K)">
+              <i class="ph ph-magnifying-glass" aria-hidden="true"></i>
+            </button>
+            <span class="admin-clock" id="adminClock" aria-label="Current time">--:--:--</span>
+            <span class="status-pill" id="serverStatusPill" data-online="true">
+              <span class="status-dot"></span><span id="serverStatusText">Online</span>
+            </span>
+            <button type="button" class="btn btn-sm power-btn" id="togglePowerBtn">
+              <i class="ph ph-power" aria-hidden="true"></i>
+              <span id="togglePowerLabel">Go offline</span>
+            </button>
+            <button type="button" class="icon-btn" id="refreshBtn" title="Refresh (R)" aria-label="Refresh">
+              <i class="ph ph-arrow-clockwise" aria-hidden="true"></i>
+            </button>
+          </div>
+        </header>
+
+        <div class="admin-content">
+          <div class="pending-banner" id="pendingBanner" hidden>
+            <div class="pending-banner-copy">
+              <span class="banner-icon"><i class="ph-fill ph-warning-circle" aria-hidden="true"></i></span>
+              <span id="pendingBannerText">A device is waiting for approval</span>
+            </div>
+            <div class="pending-banner-actions">
+              <button type="button" class="btn btn-sm btn-ink" id="bannerApproveBtn">
+                <i class="ph ph-check" aria-hidden="true"></i> Approve
+              </button>
+              <button type="button" class="btn btn-sm btn-danger-outline" id="bannerRejectBtn">Reject</button>
+              <button type="button" class="btn btn-sm btn-ghost" data-jump-tab="approvals">View all</button>
+            </div>
+          </div>
+
+          <!-- TAB: OVERVIEW -->
+          <section class="admin-panel" data-panel="overview">
+            <div class="kpi-grid">
+              <article class="kpi-card">
+                <div class="kpi-top">
+                  <span class="kpi-label">Online Devices</span>
+                  <span class="kpi-icon is-live"><i class="ph ph-devices" aria-hidden="true"></i></span>
+                </div>
+                <strong class="kpi-value" id="kpiOnline">—</strong>
+                <small id="kpiDevicesMeta">Loading…</small>
+              </article>
+              <article class="kpi-card">
+                <div class="kpi-top">
+                  <span class="kpi-label">Pending Approvals</span>
+                  <span class="kpi-icon is-amber"><i class="ph ph-shield-check" aria-hidden="true"></i></span>
+                </div>
+                <strong class="kpi-value" id="kpiPending">—</strong>
+                <small id="kpiPendingMeta">Waiting for PIN / host</small>
+              </article>
+              <article class="kpi-card">
+                <div class="kpi-top">
+                  <span class="kpi-label">Shared Files</span>
+                  <span class="kpi-icon is-accent"><i class="ph ph-files" aria-hidden="true"></i></span>
+                </div>
+                <strong class="kpi-value" id="kpiFiles">—</strong>
+                <small id="kpiFilesSize">0 B stored</small>
+              </article>
+              <article class="kpi-card">
+                <div class="kpi-top">
+                  <span class="kpi-label">Notes &amp; Links</span>
+                  <span class="kpi-icon"><i class="ph ph-note-pencil" aria-hidden="true"></i></span>
+                </div>
+                <strong class="kpi-value" id="kpiNotes">—</strong>
+                <small id="kpiUptime">Uptime 0s</small>
+              </article>
+            </div>
+
+            <div class="admin-card breakdown-card">
+              <div class="card-head">
+                <h2>Connection Health Breakdown</h2>
+                <span class="mono-tag" id="breakdownSummary">0 devices</span>
+              </div>
+              <div class="segmented-bar" id="segmentedBar" role="img" aria-label="Device status breakdown">
+                <span class="seg seg-online" id="segOnline"></span>
+                <span class="seg seg-pending" id="segPending"></span>
+                <span class="seg seg-paused" id="segPaused"></span>
+                <span class="seg seg-offline" id="segOffline"></span>
+              </div>
+              <div class="breakdown-legend" id="breakdownLegend">
+                <span><i class="dot dot-online"></i>Online <b id="legOnline">0</b></span>
+                <span><i class="dot dot-pending"></i>Pending <b id="legPending">0</b></span>
+                <span><i class="dot dot-paused"></i>Paused <b id="legPaused">0</b></span>
+                <span><i class="dot dot-offline"></i>Offline token <b id="legOffline">0</b></span>
+              </div>
+            </div>
+
+            <div class="overview-grid">
+              <div class="admin-card">
+                <div class="card-head">
+                  <h2>Live Activity &amp; Storage</h2>
+                  <span class="mono-tag" id="overviewPortTag">PORT 3000</span>
+                </div>
+                <div class="spark-wrap" id="sparkWrap" aria-label="Activity chart">
+                  <div class="spark-tooltip" id="sparkTooltip" hidden></div>
+                </div>
+                <div class="disk-block">
+                  <div class="disk-row">
+                    <span>Host Disk Usage</span>
+                    <strong id="diskLabel">—</strong>
+                  </div>
+                  <div class="disk-track"><span id="diskFill"></span></div>
+                  <small id="diskSub">—</small>
+                </div>
+                <div class="quick-grid">
+                  <button type="button" class="quick-btn" id="qaTogglePower">
+                    <i class="ph ph-power" aria-hidden="true"></i><span>Pause / Resume</span>
+                  </button>
+                  <button type="button" class="quick-btn" id="qaNewQr">
+                    <i class="ph ph-qr-code" aria-hidden="true"></i><span>New 1-time QR</span>
+                  </button>
+                  <button type="button" class="quick-btn" id="qaApproveAll">
+                    <i class="ph ph-check-circle" aria-hidden="true"></i><span>Approve all</span>
+                  </button>
+                  <button type="button" class="quick-btn" id="qaSweep">
+                    <i class="ph ph-broom" aria-hidden="true"></i><span>Sweep expired</span>
+                  </button>
+                  <button type="button" class="quick-btn" data-jump-tab="notes">
+                    <i class="ph ph-note-pencil" aria-hidden="true"></i><span>Send note</span>
+                  </button>
+                  <button type="button" class="quick-btn is-danger" id="qaClearFiles">
+                    <i class="ph ph-trash" aria-hidden="true"></i><span>Clear files</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="admin-card qr-card-dark">
+                <div class="card-head">
+                  <h2>One-Time QR Join</h2>
+                  <span class="mono-tag mono-tag-on-dark">15 min · single use</span>
+                </div>
+                <div class="admin-qr-box" id="adminQrBox">
+                  <span class="admin-qr-empty">Generating QR code…</span>
+                </div>
+                <div class="join-url-row">
+                  <code id="adminJoinUrl">—</code>
+                  <button type="button" class="copy-btn" id="adminCopyJoinBtn" disabled>
+                    <i class="ph ph-copy" aria-hidden="true"></i><span>Copy</span>
+                  </button>
+                </div>
+                <button type="button" class="btn btn-cream btn-sm full-btn" id="adminGenQrBtn">
+                  <i class="ph ph-qr-code" aria-hidden="true"></i> Generate fresh one-time QR
+                </button>
+              </div>
+            </div>
+
+            <div class="admin-card">
+              <div class="card-head">
+                <h2>Recent Events</h2>
+                <button type="button" class="text-btn" data-jump-tab="logs">Open full logs →</button>
+              </div>
+              <div class="recent-logs" id="recentLogs"></div>
+            </div>
+          </section>
+
+          <!-- TAB: APPROVALS -->
+          <section class="admin-panel" data-panel="approvals" hidden>
+            <div class="admin-card">
+              <div class="card-head">
+                <div>
+                  <h2>Pending Device Approvals</h2>
+                  <p class="admin-sub">Verify devices attempting to join this Wi-Fi room</p>
+                </div>
+                <div class="card-actions">
+                  <button type="button" class="btn btn-sm btn-ink" id="approveAllBtn">
+                    <i class="ph ph-check-circle" aria-hidden="true"></i> Approve all
+                  </button>
+                  <button type="button" class="btn btn-sm btn-danger-outline" id="rejectAllBtn">
+                    <i class="ph ph-x-circle" aria-hidden="true"></i> Reject all
+                  </button>
+                </div>
+              </div>
+              <div class="approval-list" id="approvalList"></div>
+            </div>
+          </section>
+
+          <!-- TAB: DEVICES -->
+          <section class="admin-panel" data-panel="devices" hidden>
+            <div class="admin-card">
+              <div class="toolbar-row">
+                <div class="pill-group" id="deviceFilterGroup">
+                  <button type="button" class="filter-chip is-active" data-dev-filter="all">All</button>
+                  <button type="button" class="filter-chip" data-dev-filter="online">Online</button>
+                  <button type="button" class="filter-chip" data-dev-filter="pending">Pending</button>
+                  <button type="button" class="filter-chip" data-dev-filter="paused">Paused</button>
+                  <button type="button" class="filter-chip" data-dev-filter="offline">Offline token</button>
+                </div>
+                <input type="search" class="admin-search" id="deviceSearch" placeholder="Search devices…" aria-label="Search devices" />
+              </div>
+              <div class="table-wrap">
+                <table class="admin-table responsive-table">
+                  <thead>
+                    <tr>
+                      <th>Device</th>
+                      <th>Type</th>
+                      <th>Status</th>
+                      <th>PIN</th>
+                      <th>ID</th>
+                      <th class="col-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="devicesTableBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- TAB: FILES -->
+          <section class="admin-panel" data-panel="files" hidden>
+            <div class="admin-card">
+              <div class="toolbar-row">
+                <div class="pill-group" id="fileCategoryGroup">
+                  <button type="button" class="filter-chip is-active" data-file-cat="all">All</button>
+                  <button type="button" class="filter-chip" data-file-cat="images">Images</button>
+                  <button type="button" class="filter-chip" data-file-cat="docs">Docs</button>
+                  <button type="button" class="filter-chip" data-file-cat="media">Media</button>
+                  <button type="button" class="filter-chip" data-file-cat="other">Other</button>
+                </div>
+                <div class="toolbar-controls">
+                  <input type="search" class="admin-search" id="fileSearch" placeholder="Search files…" aria-label="Search files" />
+                  <select class="admin-select" id="fileSortSelect" aria-label="Sort files">
+                    <option value="newest">Newest</option>
+                    <option value="largest">Largest</option>
+                    <option value="name">Name</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="bulk-bar" id="filesBulkBar">
+                <div class="bulk-left">
+                  <label class="bulk-check-all">
+                    <input type="checkbox" id="selectAllFilesChk" />
+                    <span id="bulkSelectedText">Select files</span>
+                  </label>
+                </div>
+                <div class="card-actions">
+                  <a class="btn btn-sm btn-ghost" id="adminZipBtn" href="/api/admin/files/archive" download>
+                    <i class="ph ph-file-zip" aria-hidden="true"></i> <span id="adminZipLabel">Download all ZIP</span>
+                  </a>
+                  <button type="button" class="btn btn-sm btn-danger-outline" id="bulkDeleteFilesBtn" hidden>
+                    <i class="ph ph-trash" aria-hidden="true"></i> Delete selected
+                  </button>
+                  <button type="button" class="btn btn-sm btn-danger-outline" id="adminClearFilesBtn">
+                    <i class="ph ph-broom" aria-hidden="true"></i> Clear shelf
+                  </button>
+                </div>
+              </div>
+
+              <div class="table-wrap">
+                <table class="admin-table responsive-table">
+                  <thead>
+                    <tr>
+                      <th class="col-check"></th>
+                      <th>File</th>
+                      <th>Size</th>
+                      <th>From</th>
+                      <th>Visibility</th>
+                      <th class="col-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="filesTableBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- TAB: NOTES -->
+          <section class="admin-panel" data-panel="notes" hidden>
+            <div class="admin-card">
+              <div class="card-head">
+                <div>
+                  <h2>Send Note or Link as Host</h2>
+                  <p class="admin-sub">Choose Everyone or send privately to a single verified device</p>
+                </div>
+                <button type="button" class="btn btn-sm btn-danger-outline" id="adminClearNotesBtn">
+                  <i class="ph ph-broom" aria-hidden="true"></i> Clear all notes
+                </button>
+              </div>
+              <form class="admin-note-form" id="adminNoteForm">
+                <select id="adminNoteRecipient" class="admin-select" aria-label="Recipient device">
+                  <option value="">Everyone</option>
+                </select>
+                <textarea id="adminNoteInput" rows="2" placeholder="Paste a URL, code, or message… (Ctrl+Enter to send)"></textarea>
+                <button type="submit" class="btn btn-ink">
+                  <i class="ph ph-paper-plane-right" aria-hidden="true"></i> Send
+                </button>
+              </form>
+              <div class="admin-notes-list" id="adminNotesList"></div>
+            </div>
+          </section>
+
+          <!-- TAB: LOGS -->
+          <section class="admin-panel" data-panel="logs" hidden>
+            <div class="admin-card">
+              <div class="toolbar-row">
+                <div class="pill-group" id="logLevelGroup">
+                  <button type="button" class="filter-chip is-active" data-log-level="all">All</button>
+                  <button type="button" class="filter-chip" data-log-level="auth">Auth</button>
+                  <button type="button" class="filter-chip" data-log-level="files">Files</button>
+                  <button type="button" class="filter-chip" data-log-level="system">System</button>
+                </div>
+                <div class="toolbar-controls">
+                  <input type="search" class="admin-search" id="logSearch" placeholder="Filter log text…" aria-label="Filter logs" />
+                  <button type="button" class="btn btn-sm btn-ghost" id="downloadLogsBtn">
+                    <i class="ph ph-download-simple" aria-hidden="true"></i> Export JSON
+                  </button>
+                  <button type="button" class="btn btn-sm btn-danger-outline" id="clearLogsBtn">
+                    <i class="ph ph-trash" aria-hidden="true"></i> Clear
+                  </button>
+                </div>
+              </div>
+              <div class="log-console" id="logConsole"></div>
+            </div>
+          </section>
+
+          <!-- TAB: SETTINGS -->
+          <section class="admin-panel" data-panel="settings" hidden>
+            <form class="admin-card" id="settingsForm">
+              <div class="card-head">
+                <div>
+                  <h2>Host Terminal Settings &amp; Permissions</h2>
+                  <p class="admin-sub">Stored in <code id="configPathLabel">device/config.json</code></p>
+                </div>
+                <div class="card-actions">
+                  <button type="button" class="btn btn-sm btn-ghost" id="exportConfigBtn">
+                    <i class="ph ph-download-simple" aria-hidden="true"></i> Export JSON
+                  </button>
+                  <button type="button" class="btn btn-sm btn-danger-outline" id="resetConfigBtn">Reset defaults</button>
+                  <button type="submit" class="btn btn-sm btn-ink">
+                    <i class="ph ph-floppy-disk" aria-hidden="true"></i> Save settings
+                  </button>
+                </div>
+              </div>
+
+              <div class="settings-grid">
+                <div class="field">
+                  <label for="cfgHostName">Host terminal name</label>
+                  <input id="cfgHostName" type="text" maxlength="40" />
+                </div>
+                <div class="field">
+                  <label for="cfgMaxDevices">Device connection limit</label>
+                  <select id="cfgMaxDevices">
+                    <option value="0">No limit</option>
+                    <option value="1">1 device</option>
+                    <option value="2">2 devices</option>
+                    <option value="3">3 devices</option>
+                    <option value="4">4 devices</option>
+                    <option value="5">5 devices</option>
+                    <option value="8">8 devices</option>
+                    <option value="10">10 devices</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="cfgTtl">File auto-expiry (TTL)</label>
+                  <select id="cfgTtl">
+                    <option value="0">Disabled (keep forever)</option>
+                    <option value="1">1 hour</option>
+                    <option value="6">6 hours</option>
+                    <option value="24">24 hours</option>
+                    <option value="72">3 days</option>
+                    <option value="168">7 days</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="cfgMaxSizeMb">Max file size (MB)</label>
+                  <input id="cfgMaxSizeMb" type="number" min="1" max="51200" />
+                </div>
+              </div>
+
+              <h3 class="settings-section-title">Authentication &amp; Permissions</h3>
+              <div class="toggle-grid">
+                <label class="switch-card">
+                  <span class="switch-copy"><strong>Require PIN</strong><small>New devices enter a 6-digit code or await approval</small></span>
+                  <span class="switch"><input type="checkbox" id="cfgRequirePin" /><span class="slider"></span></span>
+                </label>
+                <label class="switch-card">
+                  <span class="switch-copy"><strong>One-time QR auto-join</strong><small>Scanning QR skips the PIN verification prompt</small></span>
+                  <span class="switch"><input type="checkbox" id="cfgAutoQr" /><span class="slider"></span></span>
+                </label>
+                <label class="switch-card">
+                  <span class="switch-copy"><strong>Allow uploads</strong><small>Connected devices can upload files</small></span>
+                  <span class="switch"><input type="checkbox" id="permUploads" /><span class="slider"></span></span>
+                </label>
+                <label class="switch-card">
+                  <span class="switch-copy"><strong>Allow downloads</strong><small>Connected devices can download &amp; preview</small></span>
+                  <span class="switch"><input type="checkbox" id="permDownloads" /><span class="slider"></span></span>
+                </label>
+                <label class="switch-card">
+                  <span class="switch-copy"><strong>Allow deletes</strong><small>Connected devices can delete shared files</small></span>
+                  <span class="switch"><input type="checkbox" id="permDeletes" /><span class="slider"></span></span>
+                </label>
+                <label class="switch-card">
+                  <span class="switch-copy"><strong>Allow notes &amp; links</strong><small>Connected devices can share notes</small></span>
+                  <span class="switch"><input type="checkbox" id="permNotes" /><span class="slider"></span></span>
+                </label>
+                <label class="switch-card">
+                  <span class="switch-copy"><strong>Allow private drops</strong><small>Target files and notes to a single device</small></span>
+                  <span class="switch"><input type="checkbox" id="permPrivate" /><span class="slider"></span></span>
+                </label>
+                <label class="switch-card">
+                  <span class="switch-copy"><strong>Allow ZIP download</strong><small>Enable multi-file archive downloads</small></span>
+                  <span class="switch"><input type="checkbox" id="permZip" /><span class="slider"></span></span>
+                </label>
+              </div>
+            </form>
+
+            <div class="admin-card">
+              <div class="card-head">
+                <h2>Live Config Preview (JSON)</h2>
+                <button type="button" class="btn btn-sm btn-ghost" id="copyConfigJsonBtn">
+                  <i class="ph ph-copy" aria-hidden="true"></i> Copy JSON
+                </button>
+              </div>
+              <pre class="config-preview" id="configPreviewJson">{}</pre>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <!-- Command Palette Modal (Ctrl+K) -->
+    <dialog class="modal" id="cmdDialog" aria-label="Command palette">
+      <div class="modal-card cmd-card">
+        <div class="cmd-input-row">
+          <i class="ph ph-magnifying-glass" aria-hidden="true"></i>
+          <input id="cmdSearchInput" type="text" placeholder="Type a command or tab name…" autocomplete="off" />
+          <kbd>Esc</kbd>
+        </div>
+        <div class="cmd-list" id="cmdList"></div>
+      </div>
+    </dialog>
+
+    <!-- Custom Action / Confirm Modal -->
+    <dialog class="modal" id="adminActionDialog" aria-labelledby="adminActionTitle">
+      <form class="modal-card" id="adminActionForm" method="dialog" novalidate>
+        <button type="button" class="icon-btn modal-close" id="adminActionClose" aria-label="Close">
+          <i class="ph ph-x" aria-hidden="true"></i>
+        </button>
+        <span class="modal-badge" id="adminActionBadge" aria-hidden="true"><i class="ph ph-info"></i></span>
+        <h2 id="adminActionTitle">Confirm action</h2>
+        <p class="modal-desc" id="adminActionDesc"></p>
+        <div class="field" id="adminActionInputWrap" hidden>
+          <label for="adminActionInput" id="adminActionInputLabel">Value</label>
+          <input id="adminActionInput" type="text" maxlength="40" autocomplete="off" />
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="adminActionCancel">Cancel</button>
+          <button type="submit" class="btn btn-ink" id="adminActionSubmit">Confirm</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div class="toast-stack" id="adminToastStack" aria-live="polite"></div>
+
+    <script type="module" src="/js/admin.js"></script>
+  </body>
+</html>

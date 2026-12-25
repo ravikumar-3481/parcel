@@ -191,6 +191,10 @@ const uploadEls = new Map();
 /* -------------------------------------------------------------------------- */
 
 function init() {
+  const adminLink = $('adminLink');
+  if (adminLink && ['localhost', '127.0.0.1', '::1', '[::1]'].includes(window.location.hostname)) {
+    adminLink.hidden = false;
+  }
   applyDeviceToUI();
   renderDevices();
   bindEvents();

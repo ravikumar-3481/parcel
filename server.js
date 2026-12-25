@@ -307,6 +307,67 @@ export async function createParcelServer(options = {}) {
   const onDeviceApproved = typeof options.onDeviceApproved === 'function' ? options.onDeviceApproved : null;
   const storageStatsProvider =
     typeof options.storageInfo === 'function' ? options.storageInfo : null;
+  const serverStartedAt = Date.now();
+  const adminLogs = Array.isArray(options.logs) ? options.logs : [];
+  const adminActivity = Array.isArray(options.activity) ? options.activity : new Array(32).fill(0);
+  let adminActivityBucket = 0;
+
+  function classifyAdminLog(line) {
+    const text = String(line || '').toLowerCase();
+    if (/pin|verified|approved|rejected|revoked|device|qr link|offline|online|paused/.test(text)) return 'auth';
+    if (/file|upload|download|delete|clear|expired|note|zip/.test(text)) return 'files';
+    return 'system';
+  }
+
+  function recordEvent(message) {
+    const clean = String(message ?? '').trim();
+    if (!clean) return;
+    adminActivityBucket += 1;
+    // Avoid duplicating lines if main()'s `log` already pushes into the same shared array.
+    if (!Array.isArray(options.logs)) {
+      const now = new Date();
+      const time = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+      adminLogs.push({ time, message: clean, level: classifyAdminLog(clean) });
+      if (adminLogs.length > 300) adminLogs.shift();
+    }
+  }
+
+  const adminActivityTimer = setInterval(() => {
+    adminActivity.push(adminActivityBucket);
+    if (adminActivity.length > 40) adminActivity.shift();
+    adminActivityBucket = 0;
+  }, 3000);
+  adminActivityTimer.unref?.();
+
+  function isLoopbackAddress(addr) {
+    const raw = String(addr || '').trim().toLowerCase();
+    return raw === '127.0.0.1' || raw === '::1' || raw === '::ffff:127.0.0.1';
+  }
+
+  function isLoopbackRequest(req) {
+    // Never trust Host or X-Forwarded-For headers; validate the actual TCP socket address.
+    if (req.headers?.['x-forwarded-for'] || req.headers?.forwarded) return false;
+    const remote = options.isHostRequest
+      ? options.isHostRequest(req)
+      : isLoopbackAddress(req.socket?.remoteAddress);
+    return Boolean(remote);
+  }
+
+  function requireHostOnly(req, res, next) {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isLoopbackRequest(req)) {
+      if (req.originalUrl.startsWith('/api/')) {
+        res.status(403).json({
+          error: 'Access denied. The Admin Console can only be opened on the host device.',
+          code: 'HOST_ONLY',
+        });
+        return;
+      }
+      res.status(403).sendFile(path.join(publicDir, 'admin-denied.html'));
+      return;
+    }
+    next();
+  }
 
   await fsp.mkdir(configDir, { recursive: true });
   let terminalConfig = await loadTerminalConfig(configFile, {
@@ -1519,6 +1580,296 @@ export async function createParcelServer(options = {}) {
     }
   });
 
+  /* --------------------- Host-Only Admin Console APIs --------------------- */
+
+  app.get(['/admin', '/admin/', '/admin.html'], requireHostOnly, (_req, res) => {
+    res.sendFile(path.join(publicDir, 'admin.html'));
+  });
+
+  app.use('/api/admin', requireHostOnly, express.json({ limit: '64kb' }));
+
+  app.get('/api/admin/overview', async (_req, res, next) => {
+    try {
+      const port = currentPort();
+      const devs = listDevices();
+      const pend = listPendingDevices();
+      const allFiles = sortedFiles(null).map(fileView);
+      const allNotes = sortedNotes(null).map(noteView);
+      res.json({
+        online: serverOnline,
+        uptimeMs: Date.now() - serverStartedAt,
+        port,
+        localUrl: `http://localhost:${port}`,
+        adminUrl: `http://localhost:${port}/admin`,
+        joinUrl: resolveJoinUrl(port),
+        config: getConfig(),
+        configPath: configFile,
+        storage: await storageInfo(),
+        stats: {
+          devicesTotal: devs.length,
+          devicesOnline: devs.filter((d) => d.online && !d.paused).length,
+          devicesPaused: devs.filter((d) => d.paused).length,
+          devicesPending: pend.length,
+          filesTotal: allFiles.length,
+          filesBytes: totalSharedBytes(null),
+          notesTotal: allNotes.length,
+          logsTotal: adminLogs.length,
+        },
+        activity: adminActivity.slice(-32),
+        recentLogs: adminLogs.slice(-8).reverse(),
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/admin/server/status', (req, res) => {
+    const nextOnline = Boolean(req.body?.online);
+    const result = setServerOnline(nextOnline);
+    recordEvent(nextOnline ? 'Server switched ONLINE from web admin' : 'Server switched OFFLINE from web admin');
+    res.json(result);
+  });
+
+  app.post('/api/admin/join-link', async (_req, res, next) => {
+    try {
+      const created = createJoinUrl();
+      if (!created) {
+        res.status(503).json({ error: 'No Wi-Fi LAN address available for a join link.' });
+        return;
+      }
+      const qrDataUrl = await QRCode.toDataURL(created.url, {
+        errorCorrectionLevel: 'M',
+        margin: 1,
+        width: 520,
+        color: { dark: '#1e1c19', light: '#f7f3ea' },
+      });
+      recordEvent('Generated new one-time QR join link from web admin');
+      res.json({ url: created.url, qrDataUrl, expiresAt: created.expiresAt });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/admin/sweep', async (_req, res) => {
+    const beforeFiles = files.size;
+    const beforeNotes = notes.size;
+    await sweepExpired();
+    const removedFiles = Math.max(0, beforeFiles - files.size);
+    const removedNotes = Math.max(0, beforeNotes - notes.size);
+    recordEvent(`Swept expired items (${removedFiles} files, ${removedNotes} notes)`);
+    res.json({ ok: true, removedFiles, removedNotes });
+  });
+
+  app.get('/api/admin/devices', (_req, res) => {
+    res.json({ devices: listDevices(), pending: listPendingDevices(), maxDevices: terminalConfig.maxDevices });
+  });
+
+  app.post('/api/admin/devices/approve-all', (_req, res) => {
+    const pending = listPendingDevices();
+    const approved = [];
+    const failed = [];
+    for (const p of pending) {
+      const r = approvePendingDevice(p.id);
+      if (r.ok) approved.push(r.device);
+      else failed.push({ id: p.id, name: p.name, reason: r.reason });
+    }
+    res.json({ ok: true, approved, failed });
+  });
+
+  app.post('/api/admin/devices/reject-all', (_req, res) => {
+    const pending = listPendingDevices();
+    const rejected = [];
+    for (const p of pending) {
+      const r = rejectPendingDevice(p.id);
+      if (r.ok) rejected.push({ id: r.id, name: r.name });
+    }
+    res.json({ ok: true, rejected });
+  });
+
+  app.post('/api/admin/devices/:id/approve', (req, res) => {
+    const result = approvePendingDevice(req.params.id);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/admin/devices/:id/reject', (req, res) => {
+    const result = rejectPendingDevice(req.params.id);
+    res.status(result.ok ? 200 : 404).json(result);
+  });
+
+  app.post('/api/admin/devices/:id/pause', (req, res) => {
+    const paused = req.body?.paused !== false;
+    const result = setDeviceOffline(req.params.id, paused);
+    res.status(result.ok ? 200 : 404).json(result);
+  });
+
+  app.patch('/api/admin/devices/:id', (req, res) => {
+    const deviceId = req.params.id;
+    const nextName = cleanText(req.body?.name, 40);
+    if (!nextName) {
+      res.status(400).json({ error: 'Device name cannot be empty.' });
+      return;
+    }
+    if (!deviceRegistry.has(deviceId) && ![...connections.values()].some((c) => c.id === deviceId)) {
+      res.status(404).json({ error: 'Device not found.' });
+      return;
+    }
+    if (!checkDeviceNameUnique(nextName, deviceId)) {
+      res.status(409).json({ error: 'That device name is already in use.' });
+      return;
+    }
+    const existing = deviceRegistry.get(deviceId);
+    const kind = existing?.kind || [...connections.values()].find((c) => c.id === deviceId)?.kind || 'desktop';
+    updateDeviceName(deviceId, nextName);
+    rememberDevice({ id: deviceId, name: nextName, kind }, existing?.joinedAt);
+    saveDevices();
+    for (const [ws, conn] of connections.entries()) {
+      if (conn.id === deviceId && ws.readyState === WebSocket.OPEN) {
+        send(ws, 'rename:success', { device: { id: deviceId, name: nextName, kind } });
+      }
+    }
+    broadcastPresence();
+    recordEvent(`Renamed device to ${nextName} from web admin`);
+    res.json({ ok: true, id: deviceId, name: nextName });
+  });
+
+  app.delete('/api/admin/devices/:id', (req, res) => {
+    const result = revokeDevice(req.params.id);
+    if (result.ok) recordEvent(`Revoked access for ${result.name} from web admin`);
+    res.status(result.ok ? 200 : 404).json(result);
+  });
+
+  app.get('/api/admin/files', (_req, res) => {
+    res.json({ files: sortedFiles(null).map(fileView), totalBytes: totalSharedBytes(null) });
+  });
+
+  app.get('/api/admin/files/archive', async (req, res) => {
+    const rawIds = typeof req.query.ids === 'string' ? req.query.ids.trim() : '';
+    const requestedIds = rawIds ? new Set(rawIds.split(',').map((s) => s.trim()).filter(Boolean)) : null;
+    const selected = sortedFiles(null).filter((m) => !requestedIds || requestedIds.has(m.id));
+    if (selected.length === 0) {
+      res.status(404).json({ error: 'No matching files to download.' });
+      return;
+    }
+    const entries = [];
+    for (const meta of selected) {
+      const fp = path.join(filesDir, meta.id);
+      try {
+        await fsp.access(fp);
+        entries.push({ name: meta.name, path: fp, date: new Date(meta.uploadedAt || Date.now()) });
+      } catch {
+        // Skip vanished files.
+      }
+    }
+    if (entries.length === 0) {
+      res.status(404).json({ error: 'No available files to archive.' });
+      return;
+    }
+    const zipName = `parcel-admin-${new Date().toISOString().slice(0, 10)}.zip`;
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', contentDisposition(zipName, 'attachment'));
+    try {
+      await streamZipToWritable(entries, res);
+      if (!res.writableEnded) res.end();
+    } catch (error) {
+      if (!res.headersSent) res.status(500).json({ error: 'Could not create archive.' });
+      else res.destroy(error);
+    }
+  });
+
+  app.get('/api/admin/files/:id/download', (req, res) => {
+    const meta = files.get(req.params.id);
+    if (!meta) {
+      res.status(404).json({ error: 'File not found.' });
+      return;
+    }
+    res.sendFile(path.join(filesDir, meta.id), {
+      acceptRanges: true,
+      cacheControl: false,
+      headers: {
+        'Content-Type': downloadContentTypeFor(meta.type || 'application/octet-stream'),
+        'Content-Disposition': contentDisposition(meta.name, 'attachment'),
+      },
+    });
+  });
+
+  app.delete('/api/admin/files/:id', async (req, res) => {
+    const ok = await deleteFileById(req.params.id);
+    if (ok) recordEvent(`Deleted file ${req.params.id.slice(0, 8)} from web admin`);
+    res.status(ok ? 200 : 404).json({ ok });
+  });
+
+  app.post('/api/admin/files/bulk-delete', async (req, res) => {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    let removed = 0;
+    for (const id of ids) {
+      if (await deleteFileById(String(id))) removed += 1;
+    }
+    res.json({ ok: true, removed });
+  });
+
+  app.post('/api/admin/files/clear', async (_req, res) => {
+    const removed = await clearAllFiles();
+    recordEvent(`Cleared ${removed} file(s) from web admin`);
+    res.json({ ok: true, removed });
+  });
+
+  app.get('/api/admin/notes', (_req, res) => {
+    res.json({ notes: sortedNotes(null).map(noteView) });
+  });
+
+  app.post('/api/admin/notes', async (req, res) => {
+    const note = await addNoteFromHost(req.body?.text, req.body?.targetDeviceId || null);
+    if (!note) {
+      res.status(400).json({ error: 'Enter a message or link first.' });
+      return;
+    }
+    res.status(201).json({ note });
+  });
+
+  app.delete('/api/admin/notes/:id', async (req, res) => {
+    const ok = await deleteNoteById(req.params.id);
+    res.status(ok ? 200 : 404).json({ ok });
+  });
+
+  app.delete('/api/admin/notes', async (_req, res) => {
+    const all = [...notes.values()];
+    for (const n of all) {
+      notes.delete(n.id);
+      broadcastVisible(n, 'note:removed', { id: n.id });
+    }
+    if (all.length > 0) await saveNotes();
+    res.json({ ok: true, removed: all.length });
+  });
+
+  app.get('/api/admin/logs', (req, res) => {
+    const level = typeof req.query.level === 'string' ? req.query.level.toLowerCase() : 'all';
+    const items = adminLogs
+      .map((entry) => ({ ...entry, level: entry.level || classifyAdminLog(entry.message) }))
+      .filter((entry) => level === 'all' || entry.level === level);
+    res.json({ logs: items });
+  });
+
+  app.delete('/api/admin/logs', (_req, res) => {
+    adminLogs.length = 0;
+    res.json({ ok: true });
+  });
+
+  app.get('/api/admin/config', (_req, res) => {
+    res.json({ config: getConfig(), configPath: configFile });
+  });
+
+  app.put('/api/admin/config', async (req, res) => {
+    const updated = await updateConfig(req.body || {});
+    recordEvent('Updated terminal settings from web admin');
+    res.json({ ok: true, config: updated, configPath: configFile });
+  });
+
+  app.post('/api/admin/config/reset', async (_req, res) => {
+    const updated = await resetConfig();
+    recordEvent('Reset terminal settings to defaults from web admin');
+    res.json({ ok: true, config: updated, configPath: configFile });
+  });
+
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'Not found.' });
   });
@@ -2392,6 +2743,7 @@ export async function createParcelServer(options = {}) {
     closed = true;
     clearInterval(heartbeat);
     clearInterval(expiryTimer);
+    clearInterval(adminActivityTimer);
     for (const id of [...trashedFiles.keys()]) {
       finalizeTrashedFile(id);
     }
@@ -2554,7 +2906,12 @@ async function main() {
     }
   };
 
-  const parcel = await createParcelServer({ log, onDeviceApproved });
+  const parcel = await createParcelServer({
+    log,
+    onDeviceApproved,
+    logs: logHistory,
+    activity: activityHistory,
+  });
   let address;
   try {
     address = await parcel.listen();
@@ -2629,6 +2986,7 @@ async function main() {
   console.log(`  ${orange('▣')}  ${bold('PARCEL')}  ${dim('local file sharing over Wi-Fi')}`);
   console.log('');
   console.log(`  ${dim('On this laptop')}   ${bold(localUrl)}`);
+  console.log(`  ${dim('Admin console')}    ${bold(`${localUrl}/admin`)}  ${dim('(host only)')}`);
   if (joinUrl) {
     console.log(`  ${dim('On your phone')}    ${bold(joinUrl)}`);
   } else {
